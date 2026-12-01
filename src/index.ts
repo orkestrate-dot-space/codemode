@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ArtifactStore } from "./artifacts.ts";
 import { buildExecuteDescription, compareTokens, estimateTokens, toolSignature } from "./catalog.ts";
 import { McpPool } from "./client.ts";
@@ -377,7 +378,7 @@ async function cmdList(p: ParsedArgs): Promise<void> {
 async function cmdSkill(p: ParsedArgs): Promise<void> {
   void p;
   const candidates = [
-    join(new URL(".", import.meta.url).pathname, "../skills/codemode/SKILL.md"),
+    fileURLToPath(new URL("../skills/codemode/SKILL.md", import.meta.url)),
     join(process.cwd(), "skills/codemode/SKILL.md"),
   ];
   for (const c of candidates) {

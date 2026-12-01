@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ArtifactStore } from "./artifacts.ts";
 import { McpPool } from "./client.ts";
 import { configFingerprint, isProjectTrusted, loadConfig, localConfigPath, resolveConfigPaths, type ServerMap } from "./config.ts";
@@ -449,7 +450,7 @@ export async function ensureDaemon(servers: ServerMap, opts: { httpPort?: number
     }
   } catch { /* ignore */ }
   try {
-    const proc = Bun.spawn([process.execPath, new URL("./index.ts", import.meta.url).pathname, "__daemon-start", ...(opts.httpPort ? ["--http", String(opts.httpPort)] : [])], {
+    const proc = Bun.spawn([process.execPath, fileURLToPath(new URL("./index.ts", import.meta.url)), "__daemon-start", ...(opts.httpPort ? ["--http", String(opts.httpPort)] : [])], {
       stdio: ["ignore", "ignore", "ignore"],
       detached: true,
     });
