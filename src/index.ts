@@ -4,6 +4,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { PartDef, TenonRuntime } from "./tenon.ts";
+// Frozen public plugin authoring surface (types + definePlugin only).
+export * from "./sdk.ts";
 import { ArtifactStore } from "./artifacts.ts";
 import { buildExecuteDescription, compareTokens, estimateTokens, toolSignature } from "./catalog.ts";
 import { McpPool } from "./client.ts";
@@ -63,7 +66,7 @@ async function cmdMcp(p: ParsedArgs): Promise<void> {
   const servers = loadServers(configPath);
   if (!standalone) {
     await ensureDaemon(servers, httpPort ? { httpPort } : {});
-    await proxyStdioToDaemon();
+    await proxyStdioToDaemon(httpPort);
     return;
   }
   const artifacts = new ArtifactStore();
@@ -81,7 +84,7 @@ async function cmdMcp(p: ParsedArgs): Promise<void> {
   await pool.closeAll();
 }
 
-async function proxyStdioToDaemon(): Promise<void> {
+async function proxyStdioToDaemon(httpPort?: number): Promise<void> {
   const sock = sockPath();
   const sessionId = crypto.randomUUID();
   const cwd = process.cwd();
@@ -109,13 +112,22 @@ async function proxyStdioToDaemon(): Promise<void> {
         continue;
       }
       void (async () => {
-        try {
-          const res = await fetch("http://localhost/rpc", {
+        const sendRpc = () =>
+          fetch("http://localhost/rpc", {
             unix: sock,
             method: "POST",
             headers: { "content-type": "application/json", "x-codemode-session": sessionId, "x-codemode-cwd": cwd },
             body: line,
           } as unknown as RequestInit);
+        try {
+          let res: Response;
+          try {
+            res = await sendRpc();
+          } catch {
+            // Daemon may have idle-reaped after 5m; respawn and retry once.
+            await ensureDaemon(loadServers(), httpPort ? { httpPort } : {});
+            res = await sendRpc();
+          }
           if (res.status === 202) return;
           const text = await res.text();
           if (!text) return;
@@ -768,6 +780,29 @@ async function cmdDoctor(p: ParsedArgs): Promise<void> {
         rows.push([`server ${name}`, green("ok"), `${n} tool${n === 1 ? "" : "s"}`]);
       }
     }
+
+    // Tenon parts: slot providers + layer diagnostics (report-only).
+    let cliRt: CliRuntime | null = null;
+    try {
+      cliRt = await bootCliRuntime(configPath);
+      for (const r of cliRt.rt.inspectAll()) {
+        const def = cliRt.rt.parts.get(r.partId)?.def;
+        rows.push([
+          `part ${r.partId}`,
+          r.state === "ACTIVE" ? green("ok") : dim(r.state.toLowerCase()),
+          `${r.version} · ${partSourceLabel(def?.sourceFile)}`.slice(0, 200),
+        ]);
+      }
+      for (const d of cliRt.rt.diagnostics) {
+        rows.push([`layer ${d.partId ?? d.slotId ?? "?"}`, yellow("warn"), `[${d.code}] ${oneLine(d.message, 140)}`]);
+      }
+      if (cliRt.rt.diagnostics.some((d) => d.code === "E_UNTRUSTED_REPO_PART")) {
+        rows.push(["repo parts", yellow("untrusted"), "run 'codemode trust' to enable"]);
+      }
+    } catch { /* parts must never break doctor */ }
+    finally {
+      await cliRt?.close().catch(() => {});
+    }
     const failed = rows.some(([, s]) => stripForCheck(s) === "FAIL") || !bunOk;
     console.log(renderTable([bold("CHECK"), bold("STATUS"), bold("DETAIL")], rows.map(([a, b, c]) => [a, b, c])));
     if (!configPath && hasUntrustedLocalConfig(process.cwd())) {
@@ -793,6 +828,592 @@ async function cmdDoctor(p: ParsedArgs): Promise<void> {
     await pool.closeAll();
   }
 }
+
+// ---------------------------------------------------------------------------
+// Tenon mechanics: inspect / eject / swap / share / verify / plugin / doctor
+// ---------------------------------------------------------------------------
+
+type CliRuntime = {
+  rt: import("./tenon.ts").TenonRuntime;
+  pool: McpPool;
+  sandbox: WorkerPoolSandbox;
+  close: () => Promise<void>;
+};
+
+/** Boot a throwaway Tenon runtime for mechanic commands (closed afterwards). */
+async function bootCliRuntime(configPath?: string): Promise<CliRuntime> {
+  const { createCodemodeRuntime } = await import("./tenon.ts");
+  const servers = loadServers(configPath);
+  const pool = new McpPool(servers, {});
+  const sandbox = new WorkerPoolSandbox({ pool });
+  const rt = await createCodemodeRuntime({ pool, sandbox });
+  return {
+    rt,
+    pool,
+    sandbox,
+    close: async () => {
+      await sandbox.close().catch(() => {});
+      await pool.closeAll().catch(() => {});
+    },
+  };
+}
+
+/** Short source label for inspect/doctor rows. */
+function partSourceLabel(sourceFile: string | undefined): string {
+  if (!sourceFile) return "builtin";
+  if (sourceFile.includes("src/parts/") || sourceFile.endsWith("src/tenon.ts")) return "builtin";
+  if (sourceFile.includes(".codemode")) return "repo-override";
+  const home = process.env.HOME ?? "";
+  if (home && sourceFile.startsWith(home)) return "user-override";
+  return "file";
+}
+
+/** Resolve a slot-or-part id to its live runtime entry. */
+function resolvePartEntry(
+  rt: TenonRuntime,
+  target: string,
+): { def: PartDef; api: unknown } {
+  const byId = rt.parts.get(target);
+  if (byId) return { def: byId.def, api: byId.next?.api ?? byId.api };
+  const pid = rt.slotProvider.get(target);
+  if (pid) {
+    const e = rt.parts.get(pid);
+    if (e) return { def: e.def, api: e.next?.api ?? e.api };
+  }
+  // Suffix match: `search` matches `codemode.search` / `search.default`.
+  for (const e of rt.parts.values()) {
+    if (e.def.slot === target || e.def.slot.endsWith(`.${target}`) || e.def.id === target || e.def.id.endsWith(`.${target}`)) {
+      return { def: e.def, api: e.next?.api ?? e.api };
+    }
+  }
+  throw new Error(`unknown slot or part "${target}" (see 'codemode inspect')`);
+}
+
+/** Strip the `error: ` prefix from runMechanic failure output for CLI messages. */
+function mechanicErr(output: string): string {
+  return output.replace(/^error:\s*/, "");
+}
+
+/** Extract a human error from runMechanic swap failure output (JSON or prefixed). */
+function swapErrText(output: string): string {
+  try {
+    const j = JSON.parse(output) as { error?: unknown };
+    if (j && typeof j.error === "string" && j.error) return j.error;
+  } catch { /* not JSON: fall through */ }
+  return mechanicErr(output);
+}
+
+/** Shared mechanic wiring: user parts dir + plugin lockfile + project trust. */
+async function mechanicBaseOpts(): Promise<{
+  cwd: string;
+  partsDir: string;
+  lockPath: string;
+  isMcp: boolean;
+  skipConfirm: boolean;
+  isTrusted: (cwd: string) => boolean;
+  resolveTarget: typeof resolvePartEntry;
+}> {
+  const { userPartsDir } = await import("./tenon.ts");
+  const { pluginsLockPath } = await import("./kernel/paths.ts");
+  const { isProjectTrusted } = await import("./config.ts");
+  return {
+    cwd: process.cwd(),
+    partsDir: userPartsDir(),
+    lockPath: pluginsLockPath(),
+    isMcp: false,
+    skipConfirm: true,
+    isTrusted: isProjectTrusted,
+    resolveTarget: resolvePartEntry,
+  };
+}
+
+async function cmdInspect(p: ParsedArgs): Promise<void> {
+  const { runMechanic } = await import("@orkestrate/tenon");
+  const cli = await bootCliRuntime(strFlag(p, "--config"));
+  try {
+    const res = await runMechanic(cli.rt, "codemode", "inspect", [], await mechanicBaseOpts());
+    if (res.code !== 0) {
+      console.error(mechanicErr(res.output));
+      process.exit(1);
+    }
+    const inspected = (res.data as Array<{ partId: string; slot: string; version: string; state: string }>) ?? [];
+    const rows = inspected.map((r) => {
+      const def = cli.rt.parts.get(r.partId)?.def;
+      const diag = cli.rt.diagnostics.find((d) => d.partId === r.partId || d.partId === def?.slot);
+      return {
+        slot: r.slot,
+        id: r.partId,
+        version: r.version,
+        source: partSourceLabel(def?.sourceFile),
+        health: diag ? "error" : r.state === "ACTIVE" ? "ok" : r.state.toLowerCase(),
+        detail: diag?.message ?? "",
+      };
+    });
+    if (p.flags.get("--json") === true) {
+      console.log(JSON.stringify({ slots: rows, diagnostics: cli.rt.diagnostics }, null, 2));
+      return;
+    }
+    console.log(
+      renderTable(
+        [bold("SLOT"), bold("PART"), bold("VERSION"), bold("SOURCE"), bold("HEALTH")],
+        rows.map((r) => [
+          r.slot,
+          r.id,
+          r.version,
+          r.source,
+          r.health === "ok" ? green("ok") : r.health === "disabled" ? dim("disabled") : red("error"),
+        ]),
+      ),
+    );
+    for (const r of rows.filter((x) => x.detail)) console.error(`${yellow("!")} ${r.id}: ${oneLine(r.detail, 200)}`);
+    if (rows.length === 0) console.log(dim("No parts registered."));
+  } finally {
+    await cli.close();
+  }
+}
+
+async function cmdEject(p: ParsedArgs): Promise<void> {
+  const { userPartsDir } = await import("./tenon.ts");
+  const { runMechanic } = await import("@orkestrate/tenon");
+  const id = p.positionals[0];
+  if (!id) {
+    console.error(`Missing <id>. Run 'codemode eject --help' for usage.`);
+    process.exit(1);
+  }
+  if (p.positionals.length > 1) {
+    console.error(`Too many arguments. Run 'codemode eject --help' for usage.`);
+    process.exit(1);
+  }
+  const cli = await bootCliRuntime(strFlag(p, "--config"));
+  try {
+    const { existsSync: exists } = await import("node:fs");
+    const { join } = await import("node:path");
+    let dest = strFlag(p, "--out");
+    if (!dest) {
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(userPartsDir(), { recursive: true });
+      try {
+        dest = join(userPartsDir(), `${resolvePartEntry(cli.rt, id).def.id}.ts`);
+      } catch (e) {
+        console.error(e instanceof Error ? e.message : String(e));
+        process.exit(1);
+      }
+    }
+    if (exists(dest) && p.flags.get("--force") !== true) {
+      console.error(`refusing to overwrite ${dest} (pass --force)`);
+      process.exit(1);
+    }
+    // Delegate the eject (copy + tenon-import pinning) to @orkestrate/tenon.
+    const argv = [id, "--out", dest];
+    if (p.flags.get("--force") === true) argv.push("--force");
+    const res = await runMechanic(cli.rt, "codemode", "eject", argv, await mechanicBaseOpts());
+    if (res.code !== 0) {
+      console.error(mechanicErr(res.output));
+      process.exit(1);
+    }
+    console.log(`ejected ${id} -> ${res.output || dest} (live on next start; 'codemode swap' for immediate)`);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  } finally {
+    await cli.close();
+  }
+}
+
+async function cmdSwap(p: ParsedArgs): Promise<void> {
+  const { loadPartFile, requireMechanic } = await import("./tenon.ts");
+  const { daemonSwap } = await import("./daemon.ts");
+  const { runMechanic } = await import("@orkestrate/tenon");
+  const target = p.positionals[0];
+  const withFile = strFlag(p, "--with");
+  if (!target || p.positionals.length > 1) {
+    console.error(`Usage: codemode swap <slot|id> --with <file> [--yes] [--no-persist]. Run 'codemode swap --help' for usage.`);
+    process.exit(1);
+  }
+  if (!withFile) {
+    console.error(`Missing --with <file>. Run 'codemode swap --help' for usage.`);
+    process.exit(1);
+  }
+  try {
+    requireMechanic({ confirmed: p.flags.get("--yes") === true, isMcp: false });
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
+  const { resolve } = await import("node:path");
+  const file = resolve(withFile);
+  // Trust-gated repo parts: refuse cleanly when the file lives in an
+  // untrusted <cwd>/.codemode/ tree.
+  const { isProjectTrusted } = await import("./config.ts");
+  const cwd = process.cwd();
+  const repoRoot = resolve(cwd, ".codemode");
+  if ((file === repoRoot || file.startsWith(repoRoot + "/")) && !isProjectTrusted(cwd)) {
+    console.error(`untrusted repo part ${file} refused — run 'codemode trust' to enable`);
+    process.exit(1);
+  }
+  const cli = await bootCliRuntime(strFlag(p, "--config"));
+  try {
+    // Pre-flight: load + verify the part before touching anything live.
+    let def: PartDef;
+    try {
+      def = await loadPartFile(file);
+    } catch (e) {
+      // Broken file (syntax error, missing export, secret literal): the old
+      // provider stays live — report and exit without swapping.
+      console.error(`swap refused (old provider live): ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+    try {
+      const expected = resolvePartEntry(cli.rt, target);
+      if (def.slot !== expected.def.slot) {
+        console.error(`swap refused (old provider live): slot mismatch: part targets ${def.slot} (id ${def.id}), asked for ${target} (${expected.def.slot})`);
+        process.exit(1);
+      }
+    } catch (e) {
+      if (target !== def.slot && target !== def.id) {
+        console.error(`swap refused (old provider live): ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
+    }
+    try {
+      cli.rt.verifyPart(def);
+    } catch (e) {
+      console.error(`swap refused (old provider live): ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+    // Delegate persist + live swap + rollback to @orkestrate/tenon.
+    // onSwap hot-swaps the live daemon with the PINNED persisted path so
+    // external files with bare "@orkestrate/tenon" resolve cleanly.
+    const { userPartsDir } = await import("./tenon.ts");
+    const { pluginsLockPath } = await import("./kernel/paths.ts");
+    const argv = [target, "--with", file];
+    if (p.flags.get("--yes") === true) argv.push("--yes");
+    if (p.flags.get("--no-persist") === true) argv.push("--no-persist");
+    let liveUpdated = false;
+    let swappedDef: PartDef | null = null;
+    const res = await runMechanic(cli.rt, "codemode", "swap", argv, {
+      cwd,
+      partsDir: userPartsDir(),
+      lockPath: pluginsLockPath(),
+      isMcp: false,
+      isTrusted: isProjectTrusted,
+      resolveTarget: resolvePartEntry,
+      onSwap: async (activeFile, activeDef) => {
+        swappedDef = activeDef as PartDef;
+        const live = await daemonSwap(activeFile, { slot: activeDef.slot, cwd });
+        if (live.reachable && live.ok) {
+          liveUpdated = true;
+          return { ok: true };
+        }
+        if (live.reachable && !live.ok) return { ok: false, error: live.error ?? "unknown error" };
+        return { ok: true };
+      },
+    });
+    if (res.code !== 0) {
+      console.error(`swap failed, rolled back (old provider live): ${swapErrText(res.output)}`);
+      process.exit(1);
+    }
+    const done = swappedDef ?? def;
+    console.log(`swapped ${done.slot} -> ${done.id} (${done.version})${liveUpdated ? " [live daemon updated]" : " [persisted; active on next daemon start]"}`);
+  } finally {
+    await cli.close();
+  }
+}
+
+async function cmdShare(p: ParsedArgs): Promise<void> {
+  const { runMechanic } = await import("@orkestrate/tenon");
+  const id = p.positionals[0];
+  if (!id) {
+    console.error(`Missing <id>. Run 'codemode share --help' for usage.`);
+    process.exit(1);
+  }
+  if (p.positionals.length > 1) {
+    console.error(`Too many arguments. Run 'codemode share --help' for usage.`);
+    process.exit(1);
+  }
+  const cli = await bootCliRuntime(strFlag(p, "--config"));
+  try {
+    // Resolve suffixes (`search` -> `codemode.search`) to the canonical id.
+    let canonical = id;
+    try {
+      canonical = resolvePartEntry(cli.rt, id).def.id;
+    } catch {
+      canonical = id;
+    }
+    const out = strFlag(p, "--out");
+    const force = p.flags.get("--force") === true;
+    if (out) {
+      const { existsSync: exists } = await import("node:fs");
+      if (exists(out) && !force) {
+        console.error(`refusing to overwrite ${out} (pass --force)`);
+        process.exit(1);
+      }
+    }
+    const argv = [canonical];
+    if (out) argv.push("--out", out);
+    if (force) argv.push("--force");
+    const res = await runMechanic(cli.rt, "codemode", "share", argv, await mechanicBaseOpts());
+    if (res.code !== 0) {
+      const msg = mechanicErr(res.output);
+      if (/(E_EXISTS|exists)/.test(msg) && out) {
+        console.error(`refusing to overwrite ${out} (pass --force)`);
+      } else {
+        console.error(msg);
+      }
+      process.exit(1);
+    }
+    const m = res.data as { name: string; version: string; slot: string; slotVersion: string; sourceFile: string; sha256: string };
+    console.log(JSON.stringify(out ? { ...m, shared: out } : m, null, 2));
+  } finally {
+    await cli.close();
+  }
+}
+
+async function cmdVerify(p: ParsedArgs): Promise<void> {
+  const { scanSecretLiterals, runMechanic } = await import("@orkestrate/tenon");
+  const id = p.positionals[0];
+  if (!id) {
+    console.error(`Missing <id>. Run 'codemode verify --help' for usage.`);
+    process.exit(1);
+  }
+  if (p.positionals.length > 1) {
+    console.error(`Too many arguments. Run 'codemode verify --help' for usage.`);
+    process.exit(1);
+  }
+  const cli = await bootCliRuntime(strFlag(p, "--config"));
+  try {
+    // Contract check delegates to @orkestrate/tenon; the secret-literal scan
+    // stays codemode-side (runMechanic verify covers contracts only).
+    const res = await runMechanic(cli.rt, "codemode", "verify", [id], await mechanicBaseOpts());
+    const errors: string[] = [];
+    if (res.code !== 0) errors.push(mechanicErr(res.output));
+    let defId = id;
+    try {
+      const entry = resolvePartEntry(cli.rt, id);
+      defId = entry.def.id;
+      if (errors.length === 0) {
+        const { readFileSync, existsSync: exists } = await import("node:fs");
+        if (entry.def.sourceFile && exists(entry.def.sourceFile)) {
+          const hits = scanSecretLiterals(readFileSync(entry.def.sourceFile, "utf8"));
+          if (hits.length > 0) errors.push(`raw secret literal in ${entry.def.sourceFile}`);
+        } else if (!entry.def.sourceFile) {
+          errors.push(`${entry.def.id}: no sourceFile — refusing empty stub`);
+        }
+      }
+    } catch (e) {
+      if (errors.length === 0) errors.push(e instanceof Error ? e.message : String(e));
+    }
+    if (errors.length === 0) {
+      console.log(`verified ${defId} (contract ok, no secret literals)`);
+    } else {
+      for (const err of errors) console.error(`${red("FAIL")} ${defId}: ${err.slice(0, 300)}`);
+      process.exit(1);
+    }
+  } finally {
+    await cli.close();
+  }
+}
+
+async function cmdPlugin(rawArgs: string[]): Promise<void> {
+  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
+    const firstNonFlag = rawArgs.find((t) => !t.startsWith("-"));
+    if (firstNonFlag && ["add", "remove", "list", "enable", "disable", "update"].includes(firstNonFlag)) {
+      printCommandHelp(["plugin", firstNonFlag]);
+      process.exit(0);
+    }
+    printCommandHelp(["plugin"]);
+    process.exit(0);
+  }
+  const sub = rawArgs[0];
+  if (!sub) {
+    printCommandHelp(["plugin"]);
+    process.exit(1);
+  }
+  if (sub.startsWith("-")) {
+    console.error(`Unknown option "${sub}". Run 'codemode plugin --help' for usage.`);
+    process.exit(1);
+  }
+  if (!["add", "remove", "list", "enable", "disable", "update"].includes(sub)) {
+    console.error(`Unknown plugin subcommand "${sub}". Run 'codemode plugin --help' for usage.`);
+    process.exit(1);
+  }
+  const { runMechanic } = await import("@orkestrate/tenon");
+  const { userPartsDir } = await import("./tenon.ts");
+  // add/remove/list/enable/disable delegate to @orkestrate/tenon's
+  // runMechanic (needs a live runtime for verify/remove); update stays
+  // manual (local-file refresh, lock-format aware).
+  const needsRt = ["add", "remove", "list", "enable", "disable"].includes(sub);
+  const cli = needsRt ? await bootCliRuntime() : null;
+  const baseOpts = await mechanicBaseOpts();
+  try {
+  switch (sub) {
+    case "add": {
+      const p = parseStrict(["plugin", "add"], rawArgs.slice(1));
+      const spec = p.positionals[0];
+      if (!spec || p.positionals.length > 1) {
+        console.error(`Usage: codemode plugin add <spec> [--index <urlOrPath>] [--yes]. Run 'codemode plugin add --help' for usage.`);
+        process.exit(1);
+      }
+      const indexRaw = p.flags.get("--index");
+      if (indexRaw !== undefined && typeof indexRaw !== "string") {
+        console.error(`Option "--index" requires a value. Run 'codemode plugin add --help' for usage.`);
+        process.exit(1);
+      }
+      const index = typeof indexRaw === "string" ? indexRaw : undefined;
+      // Raw unpinned https:// URLs are never fetched — pin them in a static
+      // index ({index, name}) or vendor the file locally first.
+      if (!index && /^https?:/.test(spec)) {
+        console.error(`refusing raw unpinned https:// plugin spec (pin it in a static index via 'codemode plugin add <name> --index <urlOrPath>', or vendor the file locally)`);
+        process.exit(1);
+      }
+      if (!index && /^(github:)/.test(spec)) {
+        console.error(`remote plugin specs are not fetched (pin by vendoring the file locally, then 'codemode plugin add <file>')`);
+        process.exit(1);
+      }
+      if (!index && spec.startsWith("npm:") && !/^npm:[^@\s]+@[0-9]+\.[0-9]+\.[0-9]+(-[\w.-]+)?$/.test(spec)) {
+        console.error(`npm plugin specs need an exact version: npm:pkg@1.2.3 (got ${spec})`);
+        process.exit(1);
+      }
+      // Delegate install + contract verify to @orkestrate/tenon (--yes
+      // doubles as overwrite confirm, matching the legacy CLI).
+      const argv = [spec];
+      if (index) argv.push("--index", index);
+      if (p.flags.get("--yes") === true) argv.push("--yes", "--force");
+      const res = await runMechanic(cli!.rt, "codemode", "add", argv, baseOpts);
+      if (res.code !== 0) {
+        console.error(`plugin add refused: ${mechanicErr(res.output)}`);
+        process.exit(1);
+      }
+      const entry = res.data as { id: string; version: string };
+      console.log(`added ${entry.id} (${entry.version})`);
+      break;
+    }
+    case "remove": {
+      const p = parseStrict(["plugin", "remove"], rawArgs.slice(1));
+      const id = p.positionals[0];
+      if (!id || p.positionals.length > 1) {
+        console.error(`Usage: codemode plugin remove <id>.`);
+        process.exit(1);
+      }
+      const res = await runMechanic(cli!.rt, "codemode", "remove", [id], baseOpts);
+      if (res.code !== 0) {
+        const msg = mechanicErr(res.output);
+        if (/no installed part|E_NO_PART/.test(msg)) {
+          console.error(`unknown plugin "${id}"`);
+        } else {
+          console.error(msg);
+        }
+        process.exit(1);
+      }
+      console.log(`removed ${id}`);
+      break;
+    }
+    case "list": {
+      const p = parseStrict(["plugin", "list"], rawArgs.slice(1));
+      if (p.positionals.length > 0) {
+        console.error(`Too many arguments. Run 'codemode plugin list --help' for usage.`);
+        process.exit(1);
+      }
+      const res = await runMechanic(cli!.rt, "codemode", "list", [], baseOpts);
+      if (res.code !== 0) {
+        console.error(mechanicErr(res.output));
+        process.exit(1);
+      }
+      const rows = ((res.data as Array<{ id: string; version?: string; source?: string; file?: string; enabled?: boolean }>) ?? []).map((r) => ({
+        id: r.id,
+        version: r.version && r.version !== "0.0.0" ? r.version : "?",
+        source: r.source && r.source !== r.file ? r.source : "user file",
+        enabled: r.enabled !== false,
+      }));
+      if (p.flags.get("--json") === true) {
+        console.log(JSON.stringify(rows, null, 2));
+        return;
+      }
+      if (rows.length === 0) {
+        console.log(dim("No plugins installed."));
+        console.log(dim("Install one: codemode plugin add ./my-part.ts"));
+        return;
+      }
+      console.log(
+        renderTable(
+          [bold("PLUGIN"), bold("VERSION"), bold("SOURCE"), bold("STATUS")],
+          rows.map((r) => [r.id, r.version, r.source, r.enabled ? green("enabled") : dim("disabled")]),
+        ),
+      );
+      break;
+    }
+    case "enable":
+    case "disable": {
+      const p = parseStrict(["plugin", sub], rawArgs.slice(1));
+      const id = p.positionals[0];
+      if (!id || p.positionals.length > 1) {
+        console.error(`Usage: codemode plugin ${sub} <id>.`);
+        process.exit(1);
+      }
+      const res = await runMechanic(cli!.rt, "codemode", sub, [id], baseOpts);
+      if (res.code !== 0) {
+        console.error(mechanicErr(res.output));
+        process.exit(1);
+      }
+      console.log(`${sub}d ${id}`);
+      break;
+    }
+    case "update": {
+      const p = parseStrict(["plugin", "update"], rawArgs.slice(1));
+      const all = p.flags.get("--all") === true;
+      const id = p.positionals[0];
+      if ((id && all) || p.positionals.length > 1) {
+        console.error(`Usage: codemode plugin update [<id>|--all].`);
+        process.exit(1);
+      }
+      if (!id && !all) {
+        console.error(`Usage: codemode plugin update [<id>|--all].`);
+        process.exit(1);
+      }
+      const { existsSync: exists, copyFileSync } = await import("node:fs");
+      const { resolve, join, basename } = await import("node:path");
+      const { loadPartFile, sha256File } = await import("./tenon.ts");
+      const { pluginsLockPath } = await import("./kernel/paths.ts");
+      // Lock-format aware: reads legacy flat maps and tenon {format, parts}.
+      const { readLock: tenonReadLock, writeLock: tenonWriteLock } = await import("@orkestrate/tenon");
+      const lockOpts = { lockPath: pluginsLockPath() };
+      const lock = tenonReadLock("codemode", lockOpts);
+      const ids = all ? Object.keys(lock.parts) : [id!];
+      const results: Array<{ id: string; updated: boolean; version: string }> = [];
+      for (const pid of ids) {
+        const e = lock.parts[pid];
+        if (!e || !e.source || /^(github:|npm:|https?:)/.test(e.source)) {
+          console.log(`skipped ${pid} (remote source — vendor locally)`);
+          continue;
+        }
+        const src = resolve(e.source);
+        if (!exists(src)) {
+          console.log(`skipped ${pid} (missing ${e.source})`);
+          continue;
+        }
+        try {
+          const def = await loadPartFile(src);
+          // New-format entries store the absolute installed path in `file`;
+          // legacy entries store a basename.
+          const destName = e.file ? basename(e.file) : basename(src);
+          const dest = join(userPartsDir(), destName);
+          copyFileSync(src, dest);
+          lock.parts[pid] = { ...e, version: def.version, sha256: sha256File(dest), installedAt: new Date().toISOString() };
+          results.push({ id: pid, updated: true, version: def.version });
+        } catch (err) {
+          console.error(`update failed for ${pid}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      tenonWriteLock("codemode", lock, lockOpts);
+      for (const r of results) console.log(`${r.updated ? "updated" : "unchanged"} ${r.id} (${r.version})`);
+      break;
+    }
+  }
+  } finally {
+    await cli?.close().catch(() => {});
+  }
+}
+
 
 function stripForCheck(s: string): string {
   return s.replace(/\u001b\[[0-9;]*m/g, "");
@@ -833,7 +1454,7 @@ async function main(): Promise<void> {
   const known = findSpec([canonical]) !== null || canonical === "bench";
   if (!known) {
     const { suggestMatches } = await import("./catalog.ts");
-    const names = ["list", "add", "rm", "import", "refresh", "exec", "mcp", "serve", "restart", "login", "logout", "auth", "setup", "doctor", "skill", "trust", "untrust"];
+    const names = ["list", "add", "rm", "import", "refresh", "exec", "mcp", "serve", "restart", "login", "logout", "auth", "setup", "doctor", "skill", "trust", "untrust", "inspect", "eject", "swap", "share", "verify", "plugin"];
     const sug = suggestMatches(cmd, names);
     console.error(`unknown command: ${cmd}${sug.length ? ` (did you mean: ${sug.join(", ")})?` : ""}\nRun 'codemode --help' for usage.`);
     process.exit(1);
@@ -945,6 +1566,35 @@ async function main(): Promise<void> {
       await cmdUntrust(p);
       break;
     }
+    case "inspect": {
+      const p = parseStrict(["inspect"], maybeInject(["inspect"]));
+      await cmdInspect(p);
+      break;
+    }
+    case "eject": {
+      const p = parseStrict(["eject"], rawRest);
+      await cmdEject(p);
+      break;
+    }
+    case "verify": {
+      const p = parseStrict(["verify"], rawRest);
+      await cmdVerify(p);
+      break;
+    }
+    case "swap": {
+      const p = parseStrict(["swap"], maybeInject(["swap"]));
+      await cmdSwap(p);
+      break;
+    }
+    case "share": {
+      const p = parseStrict(["share"], maybeInject(["share"]));
+      await cmdShare(p);
+      break;
+    }
+    case "plugin": {
+      await cmdPlugin(rawRest);
+      break;
+    }
     case "bench": {
       const { runBench } = await import("./bench.ts");
       await runBench();
@@ -956,4 +1606,9 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+// Only run the CLI when executed directly (`bun src/index.ts ...`).
+// Importing the package root (which re-exports ./sdk) must not read argv,
+// print help, or exit the host process.
+if (import.meta.main) {
+  await main();
+}

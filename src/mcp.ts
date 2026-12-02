@@ -1,12 +1,14 @@
 // src/mcp.ts — upstream MCP JSON-RPC 2.0 handler exposing exactly 1 tool: execute.
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import type { TenonRuntime } from "@orkestrate/tenon";
 import { ArtifactStore, collectArtifactHandles, handlesToMcpContent, isArtifactHandle } from "./artifacts.ts";
-import { buildExecuteDescription } from "./catalog.ts";
+import { buildExecuteDescription, rankCatalogWithRuntime } from "./catalog.ts";
 import type { McpPool } from "./client.ts";
 import { MCP_PROTOCOL_VERSIONS } from "./client.ts";
 import { getDefaultCache } from "./cache.ts";
 import { isRecursionRefused } from "./config.ts";
 import type { WorkerPoolSandbox } from "./sandbox.ts";
+import type { EngineApi } from "./parts/engine-psychoscript.ts";
 
 export const EXECUTE_TOOL_NAME = "execute";
 export const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -16,6 +18,8 @@ export type UpstreamDeps = {
   sandbox: WorkerPoolSandbox;
   artifacts?: ArtifactStore;
   version?: string;
+  /** Tenon runtime: `codemode.engine` + `codemode.search` resolve through it. */
+  runtime?: TenonRuntime | null;
 };
 
 export type JsonRpcReq = {
@@ -66,6 +70,7 @@ export class UpstreamHandler {
   private sandbox: WorkerPoolSandbox;
   private store: ArtifactStore;
   private version: string;
+  private runtime: TenonRuntime | null;
   /** Keyed by `${sessionId}:${reqId}` so concurrent agents sharing JSON-RPC
    * ids (1, 2, 3) never overwrite or cancel each other. */
   private inflight = new Map<string, AbortController>();
@@ -76,6 +81,41 @@ export class UpstreamHandler {
     this.sandbox = deps.sandbox;
     this.store = deps.artifacts ?? this.pool.store;
     this.version = deps.version ?? "0.1.0";
+    this.runtime = deps.runtime ?? null;
+  }
+
+  /** Attach (or detach) the Tenon runtime after construction (daemon path). */
+  attachRuntime(runtime: TenonRuntime | null): void {
+    this.runtime = runtime;
+  }
+
+  /** Resolve the live ExecutionEngine from `codemode.engine` (null when custom). */
+  private scopedEngine(): EngineApi | null {
+    try {
+      const engine = this.runtime?.use<EngineApi>("codemode.engine");
+      if (engine && typeof (engine as EngineApi).execute === "function") return engine as EngineApi;
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  /** Execute through the scoped engine when mounted, else the sandbox. */
+  async executeViaEngine(params: {
+    code: string;
+    timeoutMs?: number;
+    checkpoint?: string;
+    signal?: AbortSignal;
+    sessionId?: string | null;
+  }): Promise<{ value: unknown; logs: string[]; checkpoint: string }> {
+    const engine = this.scopedEngine();
+    if (engine) {
+      const res = await engine.execute(params);
+      return {
+        value: res.value,
+        logs: Array.isArray(res.logs) ? res.logs as string[] : [],
+        checkpoint: typeof res.checkpoint === "string" ? res.checkpoint : "",
+      };
+    }
+    return this.sandbox.execute(params);
   }
 
   /** Session id for an incoming request (Mcp-Session-Id header or default). */
@@ -116,6 +156,13 @@ export class UpstreamHandler {
         servers[srv] = { probed: false, tools: [] };
       }
     }
+    // Mounted Search provider (`codemode.search` slot) re-ranks the catalog when present.
+    try {
+      if (this.runtime) {
+        const ranked = await rankCatalogWithRuntime(servers, this.runtime, "");
+        return buildExecuteDescription(ranked);
+      }
+    } catch { /* fail-open: fall through to unranked catalog */ }
     return buildExecuteDescription(servers);
   }
 
@@ -175,7 +222,7 @@ export class UpstreamHandler {
             controller.signal.addEventListener("abort", () => this.inflight.delete(key), { once: true });
           }
           try {
-            const res = await this.sandbox.execute({ code, timeoutMs, checkpoint, signal: controller.signal, sessionId });
+            const res = await this.executeViaEngine({ code, timeoutMs, checkpoint, signal: controller.signal, sessionId });
             const { content } = formatExecuteResult(res.value, this.store);
             // Merge sandbox logs as prefix text block.
             if (res.logs.length > 0) {

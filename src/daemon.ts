@@ -1,44 +1,53 @@
 // src/daemon.ts — shared local daemon (unix socket + optional loopback HTTP).
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TenonRuntime } from "@orkestrate/tenon";
 import { ArtifactStore } from "./artifacts.ts";
 import { McpPool } from "./client.ts";
-import { configFingerprint, isProjectTrusted, loadConfig, localConfigPath, resolveConfigPaths, type ServerMap } from "./config.ts";
+import { configFingerprint, hasLocalConfig, isProjectTrusted, loadConfig, resolveConfigPaths, type ServerMap } from "./config.ts";
 import { createHttpApp, UpstreamHandler } from "./mcp.ts";
 import { WorkerPoolSandbox } from "./sandbox.ts";
+import { buildCodemodeApp, engineOf, loadCodemodeLayers, loadPartFile } from "./tenon.ts";
+import {
+  daemonSockPath,
+  ensureDir700,
+  httpTokenCandidates,
+  httpTokenPath as kernelHttpTokenPath,
+  legacyHttpTokenPath as kernelLegacyHttpTokenPath,
+} from "./kernel/paths.ts";
 
 export function sockPath(): string {
-  return process.env["ORKESTRATE_CODEMODE_SOCK"] ?? join(homedir(), ".cache", "orkestrate", "codemode", "daemon.sock");
+  return daemonSockPath();
 }
 
 export function httpTokenPath(): string {
-  const o = process.env["ORKESTRATE_CODEMODE_HTTP_TOKEN"];
-  if (o && o.includes("/") ) return o;
-  if (o && o.length > 0 && !o.includes("/")) {
-    // Env override is the token value itself when it doesn't look like a path.
-    // Callers that need a path should use the default; this branch keeps
-    // backwards-compat for token-value overrides via loadOrCreateHttpToken.
-    return join(homedir(), ".config", "orkestrate", "codemode-http-token");
-  }
-  return join(homedir(), ".config", "orkestrate", "codemode-http-token");
+  return kernelHttpTokenPath();
+}
+
+/** Legacy v0.1.0 HTTP token path (read via fallback only). */
+export function legacyHttpTokenPath(): string {
+  return kernelLegacyHttpTokenPath();
 }
 
 export function loadOrCreateHttpToken(): string {
   const envTok = process.env["ORKESTRATE_CODEMODE_HTTP_TOKEN"];
   if (envTok && !envTok.includes("/") && envTok.length >= 8) return envTok;
-  const p = envTok && envTok.includes("/") ? envTok : join(homedir(), ".config", "orkestrate", "codemode-http-token");
-  try {
-    if (existsSync(p)) {
-      const raw = readFileSync(p, "utf8").trim();
-      if (raw) return raw;
-    }
-  } catch { /* ignore */ }
+  const explicitPath = envTok && envTok.includes("/") ? envTok : null;
+  const candidates = explicitPath ? [explicitPath] : httpTokenCandidates();
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) {
+        const raw = readFileSync(p, "utf8").trim();
+        if (raw) return raw;
+      }
+    } catch { /* ignore */ }
+  }
   const tok = randomBytes(32).toString("hex");
+  const p = explicitPath ?? kernelHttpTokenPath();
   try {
-    mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+    ensureDir700(dirname(p));
     writeFileSync(p, tok + "\n", { encoding: "utf8", mode: 0o600 });
     try {
       chmodSync(p, 0o600);
@@ -52,14 +61,56 @@ export type DaemonParts = {
   sandbox: WorkerPoolSandbox;
   handler: UpstreamHandler;
   artifacts: ArtifactStore;
+  /** The Tenon runtime owning this parts set (slots: codemode.*). */
+  tenon: TenonRuntime;
+  /** Resolves when boot + filesystem layers finish (never rejects). */
+  tenonBooted: Promise<void>;
 };
 
-export function createDaemonParts(servers: ServerMap, env?: NodeJS.ProcessEnv): DaemonParts {
+export function createDaemonParts(servers: ServerMap, env?: NodeJS.ProcessEnv, opts: { cwd?: string } = {}): DaemonParts {
   const artifacts = new ArtifactStore();
   const pool = new McpPool(servers, { artifacts, env });
   const sandbox = new WorkerPoolSandbox({ pool });
-  const handler = new UpstreamHandler({ pool, sandbox, artifacts });
-  return { pool, sandbox, handler, artifacts };
+  const tenon = new TenonRuntime(buildCodemodeApp({ pool, sandbox, artifacts }));
+  // Route tool calls through codemode.policy / codemode.connector.
+  // Slot lookups are lazy + fail-open, so attaching before boot is safe.
+  sandbox.attachRuntime({ runtime: tenon });
+  const handler = new UpstreamHandler({ pool, sandbox, artifacts, runtime: tenon });
+  const cwd = opts.cwd ?? process.cwd();
+  const tenonBooted = (async (): Promise<void> => {
+    await tenon.boot();
+    // User parts + trusted repo overlay (failures => diagnostics, never throw).
+    await loadCodemodeLayers(tenon, { cwd });
+  })().catch((e: unknown) => {
+    tenon.diagnostics.push({ code: "E_BOOT", message: e instanceof Error ? e.message : String(e) });
+  });
+  return { pool, sandbox, handler, artifacts, tenon, tenonBooted };
+}
+
+/** Execute through the mounted `codemode.engine` when live, else the sandbox. */
+export async function executeViaParts(
+  parts: DaemonParts,
+  params: { code: string; timeoutMs?: number; checkpoint?: string; signal?: AbortSignal; suspendSignal?: AbortSignal; sessionId?: string | null },
+): Promise<{ value: unknown; logs: string[]; checkpoint: string; suspended?: boolean; snapshotBytes?: number }> {
+  const engine = engineOf(parts.tenon);
+  if (engine) {
+    const res = await engine.execute(params);
+    return {
+      value: res.value,
+      logs: Array.isArray(res.logs) ? (res.logs as string[]) : [],
+      checkpoint: typeof res.checkpoint === "string" ? res.checkpoint : "",
+      ...(res.suspended !== undefined ? { suspended: res.suspended } : {}),
+      ...(res.snapshotBytes !== undefined ? { snapshotBytes: res.snapshotBytes } : {}),
+    };
+  }
+  const res = await parts.sandbox.execute(params);
+  return {
+    value: res.value,
+    logs: res.logs,
+    checkpoint: res.checkpoint,
+    ...(res.suspended !== undefined ? { suspended: res.suspended } : {}),
+    ...(res.snapshotBytes !== undefined ? { snapshotBytes: res.snapshotBytes } : {}),
+  };
 }
 
 export class Daemon {
@@ -156,7 +207,7 @@ export class Daemon {
     const resolved = resolve(cwd);
     let hasTrustedLocal = false;
     try {
-      hasTrustedLocal = existsSync(localConfigPath(resolved)) && isProjectTrusted(resolved);
+      hasTrustedLocal = hasLocalConfig(resolved) && isProjectTrusted(resolved);
     } catch {
       hasTrustedLocal = false;
     }
@@ -185,7 +236,7 @@ export class Daemon {
       } catch {
         effective = { ...this.lastKnownGood };
       }
-      parts = createDaemonParts(effective, process.env);
+      parts = createDaemonParts(effective, process.env, { cwd: resolved });
       (parts as unknown as { __cwd?: string }).__cwd = resolved;
       this.cwdParts.set(resolved, parts);
       try {
@@ -197,6 +248,13 @@ export class Daemon {
     this.cwdParts.delete(resolved);
     this.cwdParts.set(resolved, parts);
     this.maybeReloadConfig(resolved);
+    return parts;
+  }
+
+  /** Async variant: sync parts + awaited Tenon boot/layers before executing. */
+  async partsForAsync(cwd?: string): Promise<DaemonParts> {
+    const parts = this.partsFor(cwd);
+    await parts.tenonBooted;
     return parts;
   }
 
@@ -222,12 +280,18 @@ export class Daemon {
       const cwd = req.headers.get("x-codemode-cwd") ?? undefined;
       return this.partsFor(cwd ?? undefined);
     };
+    const pickPartsAsync = async (req: Request): Promise<DaemonParts> => {
+      const cwd = req.headers.get("x-codemode-cwd") ?? undefined;
+      return this.partsForAsync(cwd ?? undefined);
+    };
+    // Ensure boot + user parts / repo overlay loaded before serving.
+    await this.parts.tenonBooted;
     const appFor = (parts: DaemonParts) => createHttpApp(parts.handler, httpToken ? { authToken: httpToken } : {});
     const routes: Record<string, (req: Request) => Promise<Response>> = {
-      "/mcp": (req) => {
+      "/mcp": async (req) => {
         touch();
         this.maybeReloadConfig(req.headers.get("x-codemode-cwd") ?? undefined);
-        const parts = pickParts(req);
+        const parts = await pickPartsAsync(req);
         const app = appFor(parts);
         const fwd = new Request(`http://127.0.0.1${new URL(req.url).pathname}`, req);
         // Propagate session headers into the HTTP app.
@@ -236,7 +300,7 @@ export class Daemon {
       // Single JSON-RPC request/response bridge (used by `codemode mcp` proxy).
       "/rpc": async (req) => {
         touch();
-        const parts = pickParts(req);
+        const parts = await pickPartsAsync(req);
         this.maybeReloadConfig(req.headers.get("x-codemode-cwd") ?? undefined);
         const body = (await req.json().catch(() => null)) as { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> } | null;
         if (!body || body.method === undefined) return new Response("bad request", { status: 400 });
@@ -247,20 +311,20 @@ export class Daemon {
         return new Response(JSON.stringify(res), { headers: { "content-type": "application/json" } });
       },
       "/health": () => Promise.resolve(new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } })),
-      "/status": (req) => {
+      "/status": async (req) => {
         touch();
-        const parts = pickParts(req);
+        const parts = await pickPartsAsync(req);
         this.maybeReloadConfig(req.headers.get("x-codemode-cwd") ?? undefined);
-        return Promise.resolve(new Response(JSON.stringify({ ok: true, servers: parts.pool.serverNames() }), { headers: { "content-type": "application/json" } }));
+        return new Response(JSON.stringify({ ok: true, servers: parts.pool.serverNames() }), { headers: { "content-type": "application/json" } });
       },
       "/exec": async (req) => {
         touch();
-        const parts = pickParts(req);
+        const parts = await pickPartsAsync(req);
         this.maybeReloadConfig(req.headers.get("x-codemode-cwd") ?? undefined);
         const body = (await req.json().catch(() => ({}))) as { code?: string; timeoutMs?: number; checkpoint?: string };
         const sessionId = req.headers.get("x-codemode-session") ?? undefined;
         try {
-          const res = await parts.sandbox.execute({ code: String(body.code ?? ""), timeoutMs: body.timeoutMs, checkpoint: body.checkpoint, sessionId });
+          const res = await executeViaParts(parts, { code: String(body.code ?? ""), timeoutMs: body.timeoutMs, checkpoint: body.checkpoint, sessionId });
           return new Response(JSON.stringify({ ok: true, value: res.value, checkpoint: res.checkpoint, logs: res.logs }), { headers: { "content-type": "application/json" } });
         } catch (e) {
           const cp = (e as Record<string, unknown>)?.["checkpoint"];
@@ -293,6 +357,49 @@ export class Daemon {
         setTimeout(() => void this.stop().then(() => process.exit(0)).catch(() => process.exit(0)), 50);
         return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
       },
+      // Unix-socket ONLY mechanic routes (never mounted on the loopback HTTP
+      // app): live Tenon part swap + inspection. MCP `tools/list` stays
+      // exactly ["execute"] on every transport.
+      "/swap": async (req) => {
+        touch();
+        const parts = await pickPartsAsync(req);
+        const body = (await req.json().catch(() => null)) as { file?: unknown; slot?: unknown } | null;
+        const file = typeof body?.file === "string" ? body.file : "";
+        const slot = typeof body?.slot === "string" && body.slot.length > 0 ? body.slot : undefined;
+        if (!file) {
+          return new Response(JSON.stringify({ ok: false, error: "missing file" }), { status: 400, headers: { "content-type": "application/json" } });
+        }
+        const cwd = req.headers.get("x-codemode-cwd") ?? process.cwd();
+        try {
+          const { resolve } = await import("node:path");
+          const abs = resolve(file);
+          const repoRoot = resolve(cwd, ".codemode");
+          if ((abs === repoRoot || abs.startsWith(repoRoot + "/")) && !isProjectTrusted(cwd)) {
+            return new Response(JSON.stringify({ ok: false, error: `untrusted repo part ${abs} refused — run 'codemode trust' to enable` }), { status: 403, headers: { "content-type": "application/json" } });
+          }
+          let def: import("./tenon.ts").PartDef;
+          try {
+            def = await loadPartFile(abs);
+          } catch (e) {
+            return new Response(JSON.stringify({ ok: false, error: `swap refused (old provider live): ${e instanceof Error ? e.message : String(e)}` }), { status: 400, headers: { "content-type": "application/json" } });
+          }
+          if (slot !== undefined && def.slot !== slot && def.id !== slot) {
+            return new Response(JSON.stringify({ ok: false, error: `slot mismatch: part targets ${def.slot} (id ${def.id}), asked for ${slot}` }), { status: 400, headers: { "content-type": "application/json" } });
+          }
+          const res = await parts.tenon.swapPart(def);
+          if (!res.ok) {
+            return new Response(JSON.stringify({ ok: false, error: res.diagnostic?.message ?? "swap failed, rolled back (old provider live)" }), { status: 400, headers: { "content-type": "application/json" } });
+          }
+          return new Response(JSON.stringify({ ok: true, id: def.id, slot: def.slot, version: def.version }), { headers: { "content-type": "application/json" } });
+        } catch (e) {
+          return new Response(JSON.stringify({ ok: false, error: e instanceof Error ? e.message : String(e) }), { status: 400, headers: { "content-type": "application/json" } });
+        }
+      },
+      "/inspect": async (req) => {
+        touch();
+        const parts = await pickPartsAsync(req);
+        return new Response(JSON.stringify({ ok: true, parts: parts.tenon.inspectAll(), diagnostics: parts.tenon.diagnostics }), { headers: { "content-type": "application/json" } });
+      },
     };
     this.bunServer = Bun.serve({
       unix: sock,
@@ -304,11 +411,11 @@ export class Daemon {
         if (req.method === "POST") {
           touch();
           const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-          const parts = pickParts(req);
+          const parts = await pickPartsAsync(req);
           const sessionId = req.headers.get("x-codemode-session") ?? undefined;
           if (body["op"] === "execute") {
             try {
-              const res = await parts.sandbox.execute({
+              const res = await executeViaParts(parts, {
                 code: String(body["code"] ?? ""),
                 timeoutMs: typeof body["timeoutMs"] === "number" ? (body["timeoutMs"] as number) : undefined,
                 checkpoint: typeof body["checkpoint"] === "string" ? (body["checkpoint"] as string) : undefined,
@@ -344,7 +451,7 @@ export class Daemon {
       const httpFetch = async (req: Request): Promise<Response> => {
         const cwd = req.headers.get("x-codemode-cwd") ?? undefined;
         this.maybeReloadConfig(cwd ?? undefined);
-        const parts = this.partsFor(cwd ?? undefined);
+        const parts = await this.partsForAsync(cwd ?? undefined);
         const app = createHttpApp(parts.handler, httpToken ? { authToken: httpToken } : {});
         const fwdUrl = new URL(req.url);
         const fwd = new Request(`http://127.0.0.1${fwdUrl.pathname}${fwdUrl.search}`, req);
@@ -402,6 +509,39 @@ export async function daemonReachable(): Promise<boolean> {
   }
 }
 
+export async function daemonSwap(
+  file: string,
+  opts: { slot?: string; cwd?: string } = {},
+): Promise<{ reachable: boolean; ok: boolean; id?: string; slot?: string; version?: string; error?: string }> {
+  if (!(await daemonReachable())) {
+    return { reachable: false, ok: false, error: "daemon not running" };
+  }
+  try {
+    const res = await fetch("http://localhost/swap", {
+      unix: sockPath(),
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-codemode-cwd": opts.cwd ?? process.cwd(),
+      },
+      body: JSON.stringify({ file, slot: opts.slot }),
+    } as unknown as RequestInit);
+    const body = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      id?: string;
+      slot?: string;
+      version?: string;
+      error?: string;
+    } | null;
+    if (res.ok && body?.ok) {
+      return { reachable: true, ok: true, id: body.id, slot: body.slot, version: body.version };
+    }
+    return { reachable: true, ok: false, error: body?.error ?? `swap failed (status ${res.status})` };
+  } catch (e) {
+    return { reachable: true, ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** Ensure a daemon is running; spawn detached `index.ts __daemon-start` if not. */
 export async function ensureDaemon(servers: ServerMap, opts: { httpPort?: number } = {}): Promise<void> {
   if (await daemonReachable()) return;
@@ -413,7 +553,7 @@ export async function ensureDaemon(servers: ServerMap, opts: { httpPort?: number
     } catch { /* ignore */ }
   }
   try {
-    mkdirSync(dirname(sock), { recursive: true });
+    mkdirSync(dirname(sock), { recursive: true, mode: 0o700 });
   } catch { /* ignore */ }
   // Guard concurrent spawns with an atomic lockfile (O_CREAT|O_EXCL).
   const lockPath = sock + ".lock";

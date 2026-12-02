@@ -1,9 +1,63 @@
 // src/compiler.ts — AST pre-flight validation + safe read-only auto-parallelizer.
 import * as acorn from "acorn";
+import type { TenonRuntime } from "@orkestrate/tenon";
 import type { ToolCatalogEntry } from "./catalog.ts";
 import { suggestMatches, toolSignature } from "./catalog.ts";
 
 export type CatalogMap = Record<string, { tools: Record<string, ToolCatalogEntry>; probed?: boolean }>;
+
+/** The Tenon slot consulted for mounted compiler passes. */
+const COMPILER_SLOT_ID = "codemode.compiler";
+const DEFAULT_COMPILER_ID = "compiler.default";
+
+/** Minimal CompilerPass provider shape (mounted at `compilerPass*` slots). */
+export type CompilerPassProvider = {
+  id?: string;
+  compile?: (code: string, catalog: unknown) => { code: string; referencedServers: string[]; parallelizedCount: number };
+  transform?: (code: string, catalog: unknown) => { code: string; referencedServers?: string[]; parallelizedCount?: number };
+};
+
+/** Collect mounted CompilerPass providers from the Tenon runtime (sorted by part id). */
+export function collectCompilerPasses(runtime: TenonRuntime | null | undefined): CompilerPassProvider[] {
+  if (!runtime) return [];
+  const out: CompilerPassProvider[] = [];
+  try {
+    for (const e of runtime.parts.values()) {
+      // The default compiler IS the builtin below: running it as a pass
+      // would recurse, so skip it here.
+      if (e.def.slot !== COMPILER_SLOT_ID || e.def.id === DEFAULT_COMPILER_ID) continue;
+      const api = (e.next?.api ?? e.api) as CompilerPassProvider | null;
+      if (!api || typeof api !== "object") continue;
+      if (typeof api.compile !== "function" && typeof api.transform !== "function") continue;
+      out.push(api);
+    }
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+/** Run mounted CompilerPass providers sequentially (best-effort, fail-open). */
+export function runCompilerPasses(
+  code: string,
+  catalog: CatalogMap,
+  runtime: TenonRuntime | null | undefined,
+): { code: string; referencedServers: string[]; parallelizedCount: number } {
+  let current = code;
+  let servers: string[] = [];
+  let count = 0;
+  for (const pass of collectCompilerPasses(runtime)) {
+    try {
+      const fn = pass.compile ?? pass.transform;
+      if (typeof fn !== "function") continue;
+      const res = (fn as (c: string, cat: unknown) => { code: string; referencedServers?: string[]; parallelizedCount?: number })(current, catalog);
+      if (res && typeof res.code === "string") current = res.code;
+      if (Array.isArray(res?.referencedServers)) servers = res.referencedServers as string[];
+      if (typeof res?.parallelizedCount === "number") count += res.parallelizedCount as number;
+    } catch { /* a throwing pass must never break compilation */ }
+  }
+  return { code: current, referencedServers: servers, parallelizedCount: count };
+}
 
 export class PreflightError extends Error {
   suggestions: string[];
@@ -175,7 +229,7 @@ function schemaTypeOf(node: unknown): string | null {
   return null;
 }
 
-export function compileScript(code: string, catalog: CatalogMap): CompileResult {
+export function compileScript(code: string, catalog: CatalogMap, runtime?: TenonRuntime | null): CompileResult {
   const { ast, transformed } = parseWithFallback(code);
   const servers = Object.keys(catalog);
   const { toReal } = aliasMapFor(servers);
@@ -251,7 +305,15 @@ export function compileScript(code: string, catalog: CatalogMap): CompileResult 
   // ---- Conservative read-only auto-parallelizer ----
   rejectPrototypeMutation(ast);
   const rewritten = parallelizeReadOnly(transformed, ast, calls, catalog);
-  return { code: rewritten.code, referencedServers, parallelizedCount: rewritten.count };
+  let out: CompileResult = { code: rewritten.code, referencedServers, parallelizedCount: rewritten.count };
+  // Mounted codemode.compiler providers run after builtins (best-effort).
+  if (runtime) {
+    const extra = runCompilerPasses(out.code, catalog, runtime);
+    // Preserve builtin referencedServers when passes don't report their own.
+    const servers = extra.referencedServers.length > 0 ? extra.referencedServers : out.referencedServers;
+    out = { code: extra.code, referencedServers: servers, parallelizedCount: out.parallelizedCount + extra.parallelizedCount };
+  }
+  return out;
 }
 
 function isReadOnly(server: string, tool: string, catalog: CatalogMap): boolean {

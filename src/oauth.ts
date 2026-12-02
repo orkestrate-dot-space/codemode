@@ -1,10 +1,16 @@
 // src/oauth.ts — MCP OAuth 2.1 (2025-11-25 / 2026-07-28): RFC 9728 PRM,
 // RFC 8414 AS discovery, RFC 7591 DCR, PKCE S256 + RFC 8707 resource,
 // single-flight token refresh, 0o600 token store. No secrets in logs.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
+import {
+  authCandidates,
+  authPath as kernelAuthPath,
+  ensureDir700,
+  legacyAuthPath as kernelLegacyAuthPath,
+  writeFile600,
+} from "./kernel/paths.ts";
 
 export type OAuthStoredToken = {
   accessToken: string;
@@ -25,36 +31,33 @@ export type OAuthStoredToken = {
 type AuthFile = { version: 1; servers: Record<string, OAuthStoredToken> };
 
 export function authFilePath(): string {
-  const o = process.env["ORKESTRATE_CODEMODE_AUTH"];
-  if (o) return o;
-  return join(homedir(), ".config", "orkestrate", "codemode-auth.json");
+  return kernelAuthPath();
+}
+
+/** Legacy v0.1.0 auth store (read via fallback only). */
+export function legacyAuthFilePath(): string {
+  return kernelLegacyAuthPath();
 }
 
 function loadAuthFile(): AuthFile {
-  const p = authFilePath();
-  try {
-    if (!existsSync(p)) return { version: 1, servers: {} };
-    const raw = readFileSync(p, "utf8");
-    const v = JSON.parse(raw) as AuthFile;
-    if (v && v.version === 1 && v.servers) return v;
-    return { version: 1, servers: {} };
-  } catch {
-    return { version: 1, servers: {} };
+  // New store wins; legacy is a non-destructive read fallback.
+  for (const p of authCandidates()) {
+    try {
+      if (!existsSync(p)) continue;
+      const raw = readFileSync(p, "utf8");
+      const v = JSON.parse(raw) as AuthFile;
+      if (v && v.version === 1 && v.servers) return v;
+    } catch {
+      continue;
+    }
   }
+  return { version: 1, servers: {} };
 }
 
 function saveAuthFile(f: AuthFile): void {
   const p = authFilePath();
-  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
-  const tmp = p + ".tmp";
-  writeFileSync(tmp, JSON.stringify(f, null, 2), { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch { /* ignore */ }
-  renameSync(tmp, p);
-  try {
-    chmodSync(p, 0o600);
-  } catch { /* ignore */ }
+  ensureDir700(dirname(p));
+  writeFile600(p, JSON.stringify(f, null, 2));
 }
 
 export function escapeHtml(s: string): string {

@@ -50,7 +50,32 @@ manage OAuth 2.1 tokens (0o600 auth file, never printed).
 - `codemode add <name> <url>` / `codemode add <name> -- <cmd> [args...]` — add a server
 - `codemode trust [dir]` / `codemode untrust [dir]` — approve or revoke local `./.codemode.json`
 - `codemode auth login <server>` — OAuth login; `codemode setup <harness>` — harness snippet
+- `codemode inspect [--json]` — live slots: id, version, source, diagnostics
+- `codemode eject <id> [--out <path>]` — emit a standalone editable part
+- `codemode swap <slot|id> --with <file> --yes` — hot-swap live part (drain + rollback, unix socket)
+- `codemode share <id> [--out <path>]` — export a part manifest/source bundle
+- `codemode verify <id>` — contract check + secret-literal scan
+- `codemode plugin add|remove|list|enable|disable|update` — manage kernel plugins
 - `codemode skill` — prints this guide; `codemode <cmd> -h` — help for any command
+
+## Tenon slots (v0.2)
+
+`codemode.engine` (psychoscript) · `codemode.connector` (MCP pool) ·
+`codemode.policy` (deny > ask > allow) · `codemode.compiler` (pre-flight +
+parallelizer) · `codemode.search` (catalog scorer) · `codemode.artifacts`
+(binary handles). `codemode eject <id>` emits any slot's source with zero
+relative imports; `codemode swap` hot-swaps it on the live daemon with
+concurrent drain + rollback. MCP `tools/list` stays `["execute"]` throughout.
+
+## Mid-`await` checkpoints
+
+## Mid-`await` checkpoints
+
+Crash checkpoints replay completed calls in 0ms. Suspended runs go further:
+`program.suspend()` snapshots live state via `psychoscript` `suspend()` /
+`toBytes()`; retry the same `execute` with `checkpoint: "<id>"` (or empty code
+against the checkpoint) and the worker `resume()`s mid-`await` — pre-`await`
+lines never re-run, mutating calls fire exactly once.
 
 ## Rules
 

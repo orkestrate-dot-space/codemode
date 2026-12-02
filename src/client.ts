@@ -714,6 +714,32 @@ export class McpPool {
     return this.servers[name] ?? null;
   }
 
+  /** True when any live connection for `name` carries a server-advertised session binding. */
+  isSessionBound(name: string): boolean {
+    for (const [key, conn] of this.conns) {
+      const base = key.includes("::") ? key.split("::")[0]! : key;
+      if (base !== name) continue;
+      if (conn.sessionId) return true;
+    }
+    return false;
+  }
+
+  /** Best-effort teardown of every connection for one server (config kept). */
+  async closeServer(name: string): Promise<void> {
+    const doomed: string[] = [];
+    for (const key of this.conns.keys()) {
+      const base = key.includes("::") ? key.split("::")[0]! : key;
+      if (base === name) doomed.push(key);
+    }
+    await Promise.all(
+      doomed.map(async (key) => {
+        const c = this.conns.get(key);
+        this.conns.delete(key);
+        if (c) await c.close().catch(() => {});
+      }),
+    );
+  }
+
   private connKey(name: string, sessionId?: string | null): string {
     const raw = this.servers[name];
     const sid = sessionId ?? this.defaultSessionId;

@@ -5,3 +5,4 @@ dist/
 .env.*
 .codemode.json
 .DS_Store
+src/.proof-stage/

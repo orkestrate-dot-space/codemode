@@ -1,7 +1,7 @@
 // src/worker.ts — secret-free Bun Worker hosting psychoscript.
 // NEVER import config/client/cache here: zero secrets in the Worker.
 // Communicates with the host strictly via postMessage RPC.
-import { Host, Runtime } from "psychoscript";
+import { Host, Runtime, toBytes } from "psychoscript";
 
 declare const self: {
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -12,9 +12,17 @@ type ExecMsg = {
   type: "exec";
   id: string;
   code: string;
+  /** Resume a suspended run instead of compiling/running `code`. */
+  resumeBytes?: Uint8Array | number[];
   servers?: Record<string, { tools: { name: string; readOnlyHint?: boolean }[]; probed?: boolean }>;
   catalogHash?: string;
   timeoutMs: number;
+};
+
+type SuspendMsg = {
+  type: "suspend";
+  id: string;
+  maxBytes?: number;
 };
 
 type ToolResultMsg = {
@@ -43,12 +51,44 @@ type Ctx = {
   servers: Record<string, { tools: { name: string; readOnlyHint?: boolean }[]; probed?: boolean }>;
   logs: string[];
 };
+
+type HostCall = { key: string; signal: AbortSignal };
+
 let currentCtx: Ctx | null = null;
 
-function rpcCall(payload: Record<string, unknown>): Promise<unknown> {
+/** The currently running program (if any), so a "suspend" message can pause it mid-await. */
+let activeProgram: { id: string; prog: ReturnType<Runtime["program"]> } | null = null;
+
+function rpcCall(payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
   const reqId = `r_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
   return new Promise<unknown>((resolve, reject) => {
-    pending.set(reqId, { resolve, reject });
+    if (signal?.aborted) {
+      reject(new Error("tool call aborted"));
+      return;
+    }
+    let onAbort: (() => void) | null = null;
+    const cleanup = () => {
+      if (onAbort && signal) signal.removeEventListener("abort", onAbort);
+    };
+    onAbort = () => {
+      // Detach without leaking: the host drops the reply and the resumed
+      // run re-issues the call with the same key (idempotent) or
+      // re-attaches to its ticket (durable).
+      pending.delete(reqId);
+      cleanup();
+      reject(new Error("tool call aborted"));
+    };
+    pending.set(reqId, {
+      resolve: (v) => {
+        cleanup();
+        resolve(v);
+      },
+      reject: (e) => {
+        cleanup();
+        reject(e);
+      },
+    });
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
     self.postMessage({ ...payload, reqId });
   });
 }
@@ -175,12 +215,35 @@ function buildNamespace(servers: Record<string, { tools: { name: string; readOnl
       },
       { type: "sync" },
     );
-  const callTool = (server: string, tool: string, args: unknown, raw: boolean) =>
-    rpcCall({ type: "toolcall", id, server, tool, args: args ?? {}, raw });
+  const callTool = (server: string, tool: string, args: unknown, raw: boolean, call?: HostCall, idempotent?: boolean) =>
+    rpcCall(
+      { type: "toolcall", id, key: call?.key, server, tool, args: args ?? {}, raw, ...(idempotent ? { idempotent: true } : {}) },
+      call?.signal,
+    );
+
+  // Mutating (non-idempotent) tool call: a durable function whose work keeps
+  // running across a suspend. start() mints a host-side ticket in <1ms so
+  // program.suspend() never blocks; wait() re-attaches to the same ticket
+  // after a resume (even on another worker); cancel() aborts a dead run.
+  function durableCall(server: string, tool: string, raw: boolean) {
+    return Host.durableFn({
+      start: (args, call) => {
+        const targs = args[0];
+        return rpcCall({ type: "toolstart", id, key: call.key, server, tool, args: targs ?? {}, raw }, call.signal).then(
+          (v) => (v ?? {}) as { ticket: string },
+        );
+      },
+      wait: (data, call) =>
+        rpcCall({ type: "toolwait", id, key: (data as { ticket: string }).ticket }, call.signal),
+      cancel: (data) => {
+        void rpcCall({ type: "toolcancel", id, key: (data as { ticket: string }).ticket }).catch(() => {});
+      },
+    });
+  }
 
   function callHelper(raw: boolean) {
-    return Host.fn(
-      (args) => {
+    return Host.durableFn({
+      start: (args, call) => {
         const server = args[0] as string;
         const tool = args[1] as string;
         const targs = args[2];
@@ -188,10 +251,16 @@ function buildNamespace(servers: Record<string, { tools: { name: string; readOnl
         if (!real) {
           throw Host.fail("UnknownServer", `Unknown MCP server "${server}"${suggest(serverNames, server)}`, toolSuggestions(server, serverNames));
         }
-        return callTool(real, tool, targs, raw);
+        return rpcCall({ type: "toolstart", id, key: call.key, server: real, tool, args: targs ?? {}, raw }, call.signal).then(
+          (v) => (v ?? {}) as { ticket: string },
+        );
       },
-      { type: "async" },
-    );
+      wait: (data, call) =>
+        rpcCall({ type: "toolwait", id, key: (data as { ticket: string }).ticket }, call.signal),
+      cancel: (data) => {
+        void rpcCall({ type: "toolcancel", id, key: (data as { ticket: string }).ticket }).catch(() => {});
+      },
+    });
   }
 
   const queryFn = Host.fn(
@@ -225,26 +294,26 @@ function buildNamespace(servers: Record<string, { tools: { name: string; readOnl
       if (head === "query" && path.length === 1) return queryFn;
       if (head === "list" && path.length === 1) {
         return Host.fn(
-          (args) => rpcCall({ type: "listcall", id, server: args[0] as string | undefined }),
-          { type: "async" },
+          (args, call) => rpcCall({ type: "listcall", id, key: (call as HostCall | undefined)?.key, server: args[0] as string | undefined }, (call as HostCall | undefined)?.signal),
+          { type: "async", idempotent: true },
         );
       }
       if (head === "schema" && path.length === 1) {
         return Host.fn(
-          (args) => rpcCall({ type: "schemacall", id, server: args[0] as string | undefined, tool: args[1] as string | undefined }),
-          { type: "async" },
+          (args, call) => rpcCall({ type: "schemacall", id, key: (call as HostCall | undefined)?.key, server: args[0] as string | undefined, tool: args[1] as string | undefined }, (call as HostCall | undefined)?.signal),
+          { type: "async", idempotent: true },
         );
       }
       if (head === "attach" && path.length === 1) {
         return Host.fn(
-          (args) => rpcCall({ type: "attachcall", id, base64: args[0] as string, mimeType: (args[1] as string) ?? "application/octet-stream" }),
+          (args, call) => rpcCall({ type: "attachcall", id, key: (call as HostCall | undefined)?.key, base64: args[0] as string, mimeType: (args[1] as string) ?? "application/octet-stream" }),
           { type: "async" },
         );
       }
       if (head === "refresh" && path.length === 1) {
         return Host.fn(
-          (args) => rpcCall({ type: "refreshcall", id, server: args[0] as string | undefined }),
-          { type: "async" },
+          (args, call) => rpcCall({ type: "refreshcall", id, key: (call as HostCall | undefined)?.key, server: args[0] as string | undefined }, (call as HostCall | undefined)?.signal),
+          { type: "async", idempotent: true },
         );
       }
       // server.tool
@@ -268,10 +337,11 @@ function buildNamespace(servers: Record<string, { tools: { name: string; readOnl
             "UnknownServer",
           );
         }
-        // Unprobed (lazy) server: never reject here; let the call pass through
-        // to host callTool, which lazily connects and returns real suggestions.
+        // Unprobed (lazy) server: never reject here; the durable call passes
+        // through to host callTool, which lazily connects and returns real
+        // suggestions.
         if (servers[real]!.probed === false) {
-          return Host.fn((args) => callTool(real, path[1]!, args[0], false), { type: "async" });
+          return durableCall(real, path[1]!, false);
         }
         const tool = path[1]!;
         const def = servers[real]!.tools.find((t) => t.name === tool);
@@ -283,7 +353,16 @@ function buildNamespace(servers: Record<string, { tools: { name: string; readOnl
             "UnknownTool",
           );
         }
-        return Host.fn((args) => callTool(real, tool, args[0], false), { type: "async" });
+        // Read-only tools are safe to run twice (suspend/resume + retries):
+        // mark them idempotent and forward that in the RPC payload.
+        const idempotent = def.readOnlyHint === true;
+        if (idempotent) {
+          return Host.fn((args, call) => callTool(real, tool, args[0], false, call as HostCall | undefined, true), {
+            type: "async",
+            idempotent: true as const,
+          });
+        }
+        return durableCall(real, tool, false);
       }
       return Host.missing(`Invalid mcp path "${path.join(".")}"`, [], "InvalidPath");
     },
@@ -305,6 +384,9 @@ function getRuntime(timeoutMs: number): Runtime {
       };
     },
     limits: { timeoutMs: norm > 0 ? norm : undefined, maxOutputBytes: 256 * 1024 },
+    // Program functions crossing into tool args fail the call; program
+    // promises in args are awaited first (their values cross instead).
+    translate: { functions: "error", promises: "await" },
   });
   sharedTimeout = norm;
   return sharedRuntime;
@@ -321,22 +403,51 @@ async function runExec(msg: ExecMsg): Promise<void> {
   currentCtx = { id, servers, logs };
   const runtime = getRuntime(timeoutMs);
 
+  let prog: ReturnType<Runtime["program"]>;
   try {
-    const result = await runtime.execute(code);
-    if (result.ok) {
-      self.postMessage({ type: "result", id, ok: true, value: result.value, logs });
-    } else {
-      self.postMessage({ type: "result", id, ok: false, error: result.error, logs });
-    }
+    prog =
+      msg.resumeBytes !== undefined
+        ? runtime.resume(msg.resumeBytes instanceof Uint8Array ? msg.resumeBytes : new Uint8Array(msg.resumeBytes))
+        : runtime.program(code);
   } catch (e) {
     self.postMessage({
       type: "result",
       id,
       ok: false,
-      error: { kind: "ExecutionFailure", message: e instanceof Error ? e.message : String(e) },
+      error: { kind: "ResumeFailure", message: e instanceof Error ? e.message : String(e) },
       logs,
     });
+    currentCtx = null;
+    return;
+  }
+  activeProgram = { id, prog };
+  // Guarded so run() and suspend() never double-post.
+  let posted = false;
+  try {
+    const outcome = await prog.run();
+    if (posted) return;
+    posted = true;
+    if (outcome.ok === true) {
+      self.postMessage({ type: "result", id, ok: true, value: outcome.value, logs });
+    } else if (outcome.ok === false) {
+      self.postMessage({ type: "result", id, ok: false, error: outcome.error, logs });
+    } else {
+      const bytes = toBytes(outcome.state);
+      self.postMessage({ type: "suspended", id, snapshot: bytes, logs });
+    }
+  } catch (e) {
+    if (!posted) {
+      posted = true;
+      self.postMessage({
+        type: "result",
+        id,
+        ok: false,
+        error: { kind: "ExecutionFailure", message: e instanceof Error ? e.message : String(e) },
+        logs,
+      });
+    }
   } finally {
+    if (activeProgram?.id === id) activeProgram = null;
     currentCtx = null;
   }
 }
@@ -365,10 +476,30 @@ function safePrint(v: unknown): string {
 }
 
 self.onmessage = (ev: MessageEvent) => {
-  const msg = ev.data as AnyMsg | Record<string, unknown>;
+  const msg = ev.data as AnyMsg | SuspendMsg | Record<string, unknown>;
   if (!msg || typeof msg !== "object") return;
   if ((msg as { type: string }).type === "exec") {
     void runExec(msg as ExecMsg);
+    return;
+  }
+  if ((msg as { type: string }).type === "suspend") {
+    const m = msg as SuspendMsg;
+    const a = activeProgram;
+    if (a && a.id === m.id) {
+      // run() resolves with the same Suspended and posts it; here we only
+      // report failures without crashing the run.
+      void a.prog.suspend(m.maxBytes !== undefined ? { maxBytes: m.maxBytes } : undefined).then(
+        () => {},
+        (e: unknown) => {
+          self.postMessage({
+            type: "suspend_error",
+            id: m.id,
+            message: e instanceof Error ? e.message : String(e),
+            running: e instanceof Runtime.SuspendError ? e.running : [],
+          });
+        },
+      );
+    }
     return;
   }
   if ((msg as { type: string }).type === "toolresult") {

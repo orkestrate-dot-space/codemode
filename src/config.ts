@@ -1,44 +1,63 @@
 // src/config.ts — normalized server configs, layered loading,
 // runtime-only placeholder expansion, 5-harness importers, self-wrap guard.
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import {
+  ensureDir700,
+  explicitConfigPath,
+  globalConfigCandidates,
+  globalConfigPath as kernelGlobalConfigPath,
+  globalDir as kernelGlobalDir,
+  legacyGlobalConfigPath as kernelLegacyGlobalConfigPath,
+  legacyLocalConfigPath as kernelLegacyLocalConfigPath,
+  localConfigCandidates,
+  localConfigPath as kernelLocalConfigPath,
+  hasLocalConfig as kernelHasLocalConfig,
+  trustedCandidates,
+  trustedPath as kernelTrustedPath,
+  writeFile600,
+} from "./kernel/paths.ts";
 
 export function trustedStorePath(): string {
-  const o = process.env["ORKESTRATE_CODEMODE_TRUSTED"];
-  if (o) return o;
-  return join(homedir(), ".config", "orkestrate", "codemode-trusted.json");
+  return kernelTrustedPath();
+}
+
+/** Legacy v0.1.0 trusted store (read via fallback only). */
+export function legacyTrustedStorePath(): string {
+  const c = trustedCandidates();
+  return c[0]!;
 }
 
 type TrustedFile = { version: 1; trusted: string[] };
 
-function loadTrustedSet(): Set<string> {
+function readTrustedFile(p: string): Set<string> | null {
   try {
-    const p = trustedStorePath();
-    if (!existsSync(p)) return new Set();
+    if (!existsSync(p)) return null;
     const raw = readFileSync(p, "utf8");
-    if (!raw.trim()) return new Set();
+    if (!raw.trim()) return null;
     const v = JSON.parse(raw) as TrustedFile;
-    if (!v || v.version !== 1 || !Array.isArray(v.trusted)) return new Set();
+    if (!v || v.version !== 1 || !Array.isArray(v.trusted)) return null;
     return new Set(v.trusted.map((s) => String(s)));
   } catch {
-    return new Set();
+    return null;
   }
+}
+
+function loadTrustedSet(): Set<string> {
+  // New store wins; legacy is a non-destructive read fallback.
+  for (const p of trustedCandidates()) {
+    const s = readTrustedFile(p);
+    if (s) return s;
+  }
+  return new Set();
 }
 
 function saveTrustedSet(set: Set<string>): void {
   const p = trustedStorePath();
-  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  ensureDir700(dirname(p));
   const doc: TrustedFile = { version: 1, trusted: [...set].sort() };
-  const tmp = p + ".tmp";
-  writeFileSync(tmp, JSON.stringify(doc, null, 2), { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch { /* ignore */ }
-  renameSync(tmp, p);
-  try {
-    chmodSync(p, 0o600);
-  } catch { /* ignore */ }
+  writeFile600(p, JSON.stringify(doc, null, 2));
 }
 
 export function isProjectTrusted(cwd: string): boolean {
@@ -70,7 +89,7 @@ export function untrustProject(cwd: string): boolean {
 
 export function hasUntrustedLocalConfig(cwd: string): boolean {
   try {
-    if (!existsSync(localConfigPath(cwd))) return false;
+    if (!kernelHasLocalConfig(cwd)) return false;
     return !isProjectTrusted(cwd);
   } catch {
     return false;
@@ -283,11 +302,31 @@ export function scrubServerMapForWrite(servers: ServerMap): { scrubbed: ServerMa
 // ---------------------------------------------------------------------------
 
 export function globalConfigPath(): string {
-  return join(homedir(), ".config", "orkestrate", "codemode.json");
+  return kernelGlobalConfigPath();
+}
+
+/** Legacy v0.1.0 global config (read via fallback only). */
+export function legacyGlobalConfigPath(): string {
+  return kernelLegacyGlobalConfigPath();
+}
+
+/** Canonical global dir: ~/.config/orkestrate/codemode/ */
+export function globalDir(): string {
+  return kernelGlobalDir();
 }
 
 export function localConfigPath(cwd = process.cwd()): string {
-  return join(cwd, ".codemode.json");
+  return kernelLocalConfigPath(cwd);
+}
+
+/** Legacy v0.1.0 local config: <cwd>/.codemode.json (read via fallback only). */
+export function legacyLocalConfigPath(cwd = process.cwd()): string {
+  return kernelLegacyLocalConfigPath(cwd);
+}
+
+/** True when either the new or the legacy local config exists. */
+export function hasLocalConfig(cwd = process.cwd()): boolean {
+  return kernelHasLocalConfig(cwd);
 }
 
 function readJsonFile(path: string): Record<string, unknown> | null {
@@ -429,11 +468,12 @@ export type LoadOptions = {
 export function loadConfig(opts: LoadOptions = {}): ServerMap {
   const env = opts.env ?? process.env;
   const cwd = opts.cwd ?? process.cwd();
-  const paths: string[] = [globalConfigPath()];
-  const local = localConfigPath(cwd);
+  // Ordered low -> high precedence; later files win. New canonical paths
+  // override their legacy fallbacks; explicit --config wins over everything.
+  const paths: string[] = [...globalConfigCandidates()];
   const allowLocal = opts.trustLocal === true || isProjectTrusted(cwd);
-  if (local !== globalConfigPath() && allowLocal) paths.push(local);
-  const explicit = opts.configPath ?? env["ORKESTRATE_CODEMODE_CONFIG"];
+  if (allowLocal) paths.push(...localConfigCandidates(cwd));
+  const explicit = opts.configPath ?? explicitConfigPath(env);
   if (explicit) paths.push(resolve(explicit));
   let merged: ServerMap = {};
   for (const p of paths) {
@@ -452,11 +492,10 @@ export function loadConfig(opts: LoadOptions = {}): ServerMap {
 export function resolveConfigPaths(opts: LoadOptions = {}): string[] {
   const env = opts.env ?? process.env;
   const cwd = opts.cwd ?? process.cwd();
-  const paths: string[] = [globalConfigPath()];
-  const local = localConfigPath(cwd);
+  const paths: string[] = [...globalConfigCandidates()];
   const allowLocal = opts.trustLocal === true || isProjectTrusted(cwd);
-  if (local !== globalConfigPath() && allowLocal) paths.push(local);
-  const explicit = opts.configPath ?? env["ORKESTRATE_CODEMODE_CONFIG"];
+  if (allowLocal) paths.push(...localConfigCandidates(cwd));
+  const explicit = opts.configPath ?? explicitConfigPath(env);
   if (explicit) paths.push(resolve(explicit));
   return paths;
 }
@@ -482,7 +521,7 @@ export function addServerToConfig(
   filePath?: string,
 ): string {
   const dest = filePath ?? globalConfigPath();
-  mkdirSync(dirname(dest), { recursive: true });
+  ensureDir700(dirname(dest));
   let doc: Record<string, unknown> = {};
   try {
     const raw = readFileSync(dest, "utf8");
@@ -527,7 +566,7 @@ export function addServerToConfig(
 /** Atomic config edit: remove a server from every known section. */
 export function removeServerFromConfig(name: string, filePath?: string): string {
   const dest = filePath ?? globalConfigPath();
-  mkdirSync(dirname(dest), { recursive: true });
+  ensureDir700(dirname(dest));
   let doc: Record<string, unknown> = {};
   try {
     const raw = readFileSync(dest, "utf8");

@@ -1,6 +1,6 @@
 {
   "name": "@orkestrate/codemode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Wrap any set of MCP servers into one sandboxed execute tool for any agent harness. CLI + MCP server, OAuth 2.1, hot-reload.",
   "license": "MIT",
@@ -8,7 +8,8 @@
     "codemode": "./src/index.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./sdk": "./src/sdk.ts"
   },
   "engines": {
     "bun": ">=1.4"
@@ -48,6 +49,7 @@
     "bench": "bun src/bench.ts"
   },
   "dependencies": {
+    "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0",
     "acorn": "^8.16.0",
     "psychoscript": "^0.4.0"
   }

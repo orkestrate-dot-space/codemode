@@ -1,7 +1,7 @@
 // src/cli.ts — declarative command registry, strict flag parser, TTY-aware formatting.
 // Self-contained: TTY-only ANSI styling (respects NO_COLOR + non-TTY piping). No external deps.
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // TTY-aware style helpers (plain text when piped or NO_COLOR)
@@ -306,6 +306,135 @@ export const COMMANDS: CommandSpec[] = [
     options: [HELP_OPT],
     examples: ["codemode untrust", "codemode untrust /path/to/project"],
   },
+  {
+    name: "inspect",
+    group: "Plugins",
+    usage: "codemode inspect [--json]",
+    summary: "List active seams, provider IDs, versions, sources",
+    description: "Shows each component (engine, connector, compiler passes, search, policy hooks) with its provider id, version, source (builtin | plugin | user-override | repo-override), and health/diagnostics from transactional hot-swaps.",
+    options: [
+      { flags: ["--json"], desc: "Output JSON instead of a table" },
+      CONFIG_OPT,
+      HELP_OPT,
+    ],
+    examples: ["codemode inspect", "codemode inspect --json"],
+  },
+  {
+    name: "eject",
+    group: "Plugins",
+    usage: "codemode eject <id> [--out <path>] [--force]",
+    summary: "Eject a provider to an editable override file",
+    description: "Writes a clean standalone editable .ts override for <id> into ~/.config/orkestrate/codemode/overrides/<id>.ts (or --out). Refuses to overwrite without --force.",
+    options: [
+      { flags: ["--out"], value: "<path>", desc: "Write the override to this path" },
+      { flags: ["--force"], desc: "Overwrite an existing file" },
+      HELP_OPT,
+    ],
+    examples: ["codemode eject compiler.preflight", "codemode eject search.default --out ./my-search.ts --force"],
+  },
+  {
+    name: "verify",
+    group: "Plugins",
+    usage: "codemode verify <id>",
+    summary: "Verify a provider contract + secret scan",
+    description: "Runs the seam-appropriate smoke test for <id> and scans its file for raw secret literals (rejects literals outside {env:}/{file:} placeholders).",
+    options: [HELP_OPT],
+    examples: ["codemode verify engine.psychoscript", "codemode verify search.default"],
+  },
+  {
+    name: "swap",
+    group: "Plugins",
+    usage: "codemode swap <slot|id> --with <file> [--yes] [--no-persist]",
+    summary: "Hot-swap a live Tenon part",
+    description: "Loads a part file (default PartDef export, secret-scanned) and swaps it onto its slot with concurrent drain + rollback. Persists the verified part into the user parts dir (active on next daemon start) and hot-swaps the live daemon over the unix socket when reachable. Refuses to overwrite an untrusted repo part; requires --yes.",
+    options: [
+      { flags: ["--with"], value: "<file>", desc: "Part file to swap in" },
+      { flags: ["--yes"], desc: "Confirm the swap (required)" },
+      { flags: ["--no-persist"], desc: "Skip persisting to the user parts dir (live-swap only)" },
+      HELP_OPT,
+    ],
+    examples: ["codemode swap codemode.search --with ./my-search.ts --yes"],
+  },
+  {
+    name: "share",
+    group: "Plugins",
+    usage: "codemode share <slot|id> [--out <path>] [--force]",
+    summary: "Export a part as a shareable bundle",
+    description: "Prints a JSON manifest (id, slot, version, source, sha256) for a live part. With --out, copies the real part source to that path.",
+    options: [
+      { flags: ["--out"], value: "<path>", desc: "Copy the part source to this path" },
+      { flags: ["--force"], desc: "Overwrite an existing file" },
+      HELP_OPT,
+    ],
+    examples: ["codemode share codemode.search", "codemode share search.default --out ./shared-search.ts"],
+  },
+  {
+    name: "plugin",
+    group: "Plugins",
+    usage: "codemode plugin <add|remove|list|enable|disable|update>",
+    summary: "Install and manage kernel plugins",
+    description: "Adds a plugin from a local .ts file, an npm package (isolated bun add), or github:owner/repo[#ref][/path]. Tracks source/version/sha256 in plugins.lock.json (0o600).",
+    options: [HELP_OPT],
+    examples: [
+      "codemode plugin add ./my-plugin.ts",
+      "codemode plugin add github:owner/repo#v1.0.0",
+      "codemode plugin list",
+    ],
+    subcommands: [
+      {
+        name: "add",
+        usage: "codemode plugin add <spec> [--index <urlOrPath>] [--yes]",
+        summary: "Install a plugin from a local file, npm, or an index",
+        options: [
+          { flags: ["--index"], value: "<urlOrPath>", desc: "Resolve <spec> as a part name from this static index" },
+          { flags: ["--yes"], desc: "Skip confirmation (non-interactive)" },
+          HELP_OPT,
+        ],
+        examples: ["codemode plugin add ./my-plugin.ts", "codemode plugin add my-search --index ./index.json"],
+      },
+      {
+        name: "remove",
+        usage: "codemode plugin remove <id>",
+        summary: "Remove an installed plugin",
+        options: [HELP_OPT],
+        examples: ["codemode plugin remove my-org.my-plugin"],
+      },
+      {
+        name: "list",
+        usage: "codemode plugin list [--json]",
+        summary: "List installed plugins",
+        options: [
+          { flags: ["--json"], desc: "Output JSON instead of a table" },
+          HELP_OPT,
+        ],
+        examples: ["codemode plugin list", "codemode plugin list --json"],
+      },
+      {
+        name: "enable",
+        usage: "codemode plugin enable <id>",
+        summary: "Enable an installed plugin",
+        options: [HELP_OPT],
+        examples: ["codemode plugin enable my-org.my-plugin"],
+      },
+      {
+        name: "disable",
+        usage: "codemode plugin disable <id>",
+        summary: "Disable an installed plugin",
+        options: [HELP_OPT],
+        examples: ["codemode plugin disable my-org.my-plugin"],
+      },
+      {
+        name: "update",
+        usage: "codemode plugin update [<id>|--all]",
+        summary: "Update one plugin or all plugins",
+        options: [
+          { flags: ["--all"], desc: "Update every installed plugin" },
+          HELP_OPT,
+        ],
+        examples: ["codemode plugin update my-org.my-plugin", "codemode plugin update --all"],
+      },
+    ],
+  },
 ];
 
 // Hidden backwards-compat aliases (never shown in help).
@@ -379,6 +508,14 @@ export function printTopHelp(): void {
     ["skill", "Print the bundled SKILL.md guide"],
     ["trust [dir]", "Trust a project directory"],
     ["untrust [dir]", "Remove trust for a project directory"],
+  ]);
+  group("Plugins", [
+    ["inspect", "List active providers + diagnostics"],
+    ["eject <id>", "Eject a provider to an editable override"],
+    ["swap <slot> --with", "Hot-swap a live part (drain + rollback)"],
+    ["share <id>", "Export a part as a shareable bundle"],
+    ["verify <id>", "Verify a provider contract + secret scan"],
+    ["plugin ...", "Install/manage parts (add/rm/list/...)"],
   ]);
   out.push(bold("Global flags:"));
   out.push(

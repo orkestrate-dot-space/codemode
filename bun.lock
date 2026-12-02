@@ -5,12 +5,15 @@
     "": {
       "name": "@orkestrate/codemode",
       "dependencies": {
+        "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0",
         "acorn": "^8.16.0",
         "psychoscript": "^0.4.0",
       },
     },
   },
   "packages": {
+    "@orkestrate/tenon": ["@orkestrate/tenon@github:orkestrate-dot-space/tenon#67fab75", { "bin": { "tenon": "./src/bin.ts" } }, "orkestrate-dot-space-tenon-67fab75", "sha512-4ox+Q9LfPSXmeTumd5DGKOSSlAtWMeclaF+8tTlymkd6dZX7VQfBAWkTn89VoyYGrQG9qsDx9gLEzd+beNR49A=="],
+
     "acorn": ["acorn@8.19.0", "", { "bin": { "acorn": "bin/acorn" } }, "sha512-oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=="],
 
     "psychoscript": ["psychoscript@0.4.0", "", { "dependencies": { "acorn": "8.16.0" }, "peerDependencies": { "effect": "^4.1.0" }, "optionalPeers": ["effect"] }, "sha512-AHzZJ7MdsSpIIDWDAai7vf7qiy5ko2IkSWBpxpiuM/GWeAltqWFU+tHNy1s3Y6JN3Uvg1P0gsXzKt/bXiGUNuQ=="],

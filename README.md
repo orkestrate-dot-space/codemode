@@ -19,6 +19,31 @@ Instead of dumping dozens of tool schemas into every prompt and ping-ponging N J
 | Mid-workflow crash forces re-running side effects | Crash checkpoints replay completed calls in 0ms |
 | Re-configure MCP servers in every harness | `codemode import --from auto` once, hot-reload everywhere |
 
+## v0.2 — built on [@orkestrate/tenon](https://github.com/orkestrate-dot-space/tenon)
+
+Six standalone-ejectable slots, each a real editable `.ts` part with zero
+relative imports (host services resolve via `codemode.host`):
+
+- `codemode.engine` — `psychoscript` sandbox execution
+- `codemode.connector` — downstream MCP pool (`listTools` / `callTool`)
+- `codemode.policy` — host-side hook waterfall (deny > ask > allow) + redaction
+- `codemode.compiler` — AST pre-flight + read-only auto-parallelizer
+- `codemode.search` — token/substring catalog scorer for `execute` signatures
+- `codemode.artifacts` — shared binary/image handle store
+
+Mechanics, not metaphors:
+
+- **Live unix-socket daemon hot-swap + rollback** — `codemode swap <slot> --with <file> --yes` drains concurrent calls, verifies the contract, secret-scans the file, and rolls back on failure. `/swap` is unix-socket only; HTTP never mutates.
+- **Polyglot NDJSON stdio engines** — swap in an out-of-process engine over stdio; in-flight dispatches resolve cleanly across the swap.
+- **Real mid-`await` snapshots** — `psychoscript` `suspend()` / `toBytes()` / `resume()`: a suspended run saves its snapshot to its checkpoint, releases the worker cleanly, and resumes mid-`await` from a different worker with zero duplicate side effects.
+
+```sh
+codemode inspect                    # live slots: id, version, source, diagnostics
+codemode eject codemode.search      # standalone .ts override you can edit
+codemode swap codemode.search --with ./my-search.ts --yes
+codemode verify codemode.search    # contract + secret-literal scan
+```
+
 ## Quickstart
 
 Requires **Bun >= 1.4**.
@@ -124,6 +149,17 @@ codemode setup <harness> [--http [url]]
 codemode doctor [--tokens]
 codemode trust [dir]
 codemode untrust [dir]
+codemode inspect [--json]
+codemode eject <id> [--out <path>] [--force]
+codemode verify <id>
+codemode swap <slot|id> --with <file> [--yes] [--no-persist]
+codemode share <slot|id> [--out <path>] [--force]
+codemode plugin add <spec> [--index <urlOrPath>] [--yes]
+codemode plugin remove <id>
+codemode plugin list [--json]
+codemode plugin enable <id>
+codemode plugin disable <id>
+codemode plugin update [<id>|--all]
 codemode skill
 codemode <cmd> -h | --help
 ```
@@ -143,6 +179,9 @@ codemode <cmd> -h | --help
 
 ## Architecture
 
+MCP never mutates: `tools/list` exposes strictly `["execute"]`. Slots, parts,
+and swaps ride the unix socket or the CLI — never the upstream MCP surface.
+
 ```
 agent ──(1 tool: execute)──▶ codemode (upstream MCP, stdio or HTTP)
                                  │ compileScript (acorn + TS fallback)
@@ -160,8 +199,9 @@ agent ──(1 tool: execute)──▶ codemode (upstream MCP, stdio or HTTP)
 - `src/client.ts` — downstream MCP pool (stdio + Streamable HTTP + SSE).
 - `src/catalog.ts` — TS signature rendering, token-budgeted `execute` description, fuzzy suggestions.
 - `src/compiler.ts` — AST pre-flight + read-only auto-parallelizer.
-- `src/worker.ts` / `src/sandbox.ts` — secret-free Worker + pool, timeouts, checkpoints, TypeError hints.
+- `src/worker.ts` / `src/sandbox.ts` — secret-free Worker + pool, timeouts, checkpoints, mid-`await` `suspend()` / `toBytes()` / `resume()`, TypeError hints.
 - `src/daemon.ts` / `src/mcp.ts` — upstream handler (1 tool: `execute`) + shared daemon (unix socket + loopback HTTP).
+- `src/tenon.ts` / `src/parts/*.ts` — six ejectable slots (`codemode.engine`, `codemode.connector`, `codemode.policy`, `codemode.compiler`, `codemode.search`, `codemode.artifacts`) on `@orkestrate/tenon`; `codemode.host` carries pool/sandbox/artifacts/`compileScript` to ejected parts.
 - `src/oauth.ts` — MCP OAuth 2.1 (RFC 9728 PRM, RFC 8414 AS, DCR/PKCE, `0o600` token store).
 - `src/cli.ts` — declarative help, strict flag parser, TTY formatting.
 

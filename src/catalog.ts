@@ -1,6 +1,7 @@
 // src/catalog.ts — TS signature rendering, token-budgeted catalog,
 // token estimates, fuzzy suggestions.
 import { renderStructuralTypeToTs, type StructuralType } from "./cache.ts";
+import type { TenonRuntime } from "@orkestrate/tenon";
 
 export type ToolCatalogEntry = {
   name: string;
@@ -89,6 +90,64 @@ export function toolSignature(server: string, tool: ToolCatalogEntry): string {
 /** ~4 chars per token heuristic. */
 export function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
+}
+
+/** Search provider shape consulted by describe() when mounted. */
+export type SearchProviderLike = {
+  id?: string;
+  search?: (query: string, opts?: { limit?: number; catalog?: unknown }) => Promise<Array<{ server: string; tool: string; score: number }>>;
+  rankCatalog?: (query: string, opts?: { limit?: number; catalog?: unknown }) => Promise<Array<{ server: string; tool: string; score: number }>>;
+};
+
+/** Reorder servers/tools using the mounted `codemode.search` slot (fail-open). */
+export async function rankCatalogWithRuntime(
+  servers: Record<string, ServerCatalog>,
+  runtime: TenonRuntime | null | undefined,
+  query = "",
+): Promise<Record<string, ServerCatalog>> {
+  if (!runtime) return servers;
+  let search: unknown = null;
+  try {
+    search = runtime.use("codemode.search");
+  } catch {
+    return servers;
+  }
+  return rankWithSearch(servers, search as SearchProviderLike | null, query);
+}
+
+/** Reorder servers/tools using a mounted Search provider (best-effort, fail-open). */
+export async function rankWithSearch(
+  servers: Record<string, ServerCatalog>,
+  search: SearchProviderLike | null | undefined,
+  query = "",
+): Promise<Record<string, ServerCatalog>> {
+  if (!search || typeof search !== "object") return servers;
+  const fn = search.search ?? search.rankCatalog;
+  if (typeof fn !== "function") return servers;
+  try {
+    const ranked = await (fn as (q: string, o: unknown) => Promise<Array<{ server: string; tool: string; score: number }>>)(query, { limit: 200, catalog: servers });
+    if (!Array.isArray(ranked) || ranked.length === 0) return servers;
+    const scoreOf = new Map(ranked.map((r) => [`${r.server}.${r.tool}`, r.score]));
+    const out: Record<string, ServerCatalog> = {};
+    for (const [srv, cat] of Object.entries(servers)) {
+      const tools = [...cat.tools].sort((a, b) => {
+        const sa = scoreOf.get(`${srv}.${a.name}`) ?? -1;
+        const sb = scoreOf.get(`${srv}.${b.name}`) ?? -1;
+        return sb - sa;
+      });
+      out[srv] = { ...cat, tools };
+    }
+    // Servers with top hits first.
+    const serverScore = (srv: string): number => {
+      let best = -1;
+      for (const t of out[srv]!.tools) best = Math.max(best, scoreOf.get(`${srv}.${t.name}`) ?? -1);
+      return best;
+    };
+    const ordered = Object.entries(out).sort((a, b) => serverScore(b[0]) - serverScore(a[0]));
+    return Object.fromEntries(ordered);
+  } catch {
+    return servers;
+  }
 }
 
 export function compareTokens(rawCatalogText: string, codemodeCatalogText: string): {
