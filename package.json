@@ -49,7 +49,7 @@
     "bench": "bun src/bench.ts"
   },
   "dependencies": {
-    "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0",
+    "@orkestrate/tenon": "^0.1.0",
     "acorn": "^8.16.0",
     "psychoscript": "^0.4.0"
   }
