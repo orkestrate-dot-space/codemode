@@ -27,7 +27,7 @@ codemode — single-tool MCP gateway over Clay
 Usage: codemode [--state-dir <path>] [--demo] <command> [args]
 
 Commands:
-  search <query>          Search the tool catalog (discover slot); prints JSON
+  search [query]          Search the tool catalog (discover slot; empty query = all tools); prints JSON
   execute <code> [--lang js]
                           Run JavaScript in the sandbox (execute slot);
                           prints the ScriptResult JSON. Code may use
@@ -39,7 +39,7 @@ Commands:
                           codemode self-references and non-stdio entries are
                           skipped (stderr). Guest scripts then reach them as
                           mcp.<server>.<tool>(args) / tools.call(<server>/<tool>, args).
-  inspect                 Print runtime.inspect_json()
+  inspect [--pretty]        Print runtime.inspect_json() (indented with --pretty)
   mcp                     Run the stdio JSON-RPC MCP server (search/execute tools)
   skill                   Print a compact agent cheat-sheet for using and extending codemode
   plugin <subcommand>     Manage plugins; run `codemode plugin --help` for subcommands
@@ -52,7 +52,8 @@ Options:
                           math_add, flaky_ping, delete_item, echo_secret) for
                           trying codemode / the starter plugins. Without it
                           the registry starts empty: only tools from imported
-                          downstream MCP servers (see `import`) are visible.";
+                          downstream MCP servers (see `import`) are visible.
+  --version, -V           Print `codemode <version>` and exit.";
 
 const PLUGIN_USAGE: &str = "\
 codemode plugin — manage plugins
@@ -70,13 +71,18 @@ Subcommands:
   remove <name>           Deactivate an active plugin (alias: rm)
   new <dir> --slot <slot> Scaffold a plugin directory (slot: discover|execute|policy|shape)
   check <dir>             Dry-run admission for a plugin directory (schema, capability,
-                          budget, declared tests); prints the report without installing.
+                          budget, declared tests, plus throwaway activation on a
+                          per-process runtime); prints the report without installing
+                          (nothing is persisted).
 
 Options:
   --index <path>          Index file for `plugin list --available` / `plugin install`
                           (default: embedded index.json)
   --state-dir <path>      State directory (default ./.clay-codemode); see `codemode --help`.
-  --demo                  Register the built-in demo tools; see `codemode --help`.";
+  --demo                  Register the built-in demo tools; see `codemode --help`.
+  CODEMODE_GITHUB_BASE <base>
+                          Override the github: clone base; clone URL is
+                          <base>/<owner>/<repo>.git (default https://github.com).";
 
 const SKILL_TEXT: &str = "\
 # codemode — agent quick reference
@@ -84,18 +90,19 @@ const SKILL_TEXT: &str = "\
 ## 1. Calling tools (Runtime AX)
 - `codemode search <query>` -> discovers tools (empty unless servers imported or `--demo`).
 - `codemode execute '<code>'` -> runs ES2020 JS in QuickJS (zero ambient fs/net/env):
-  - Downstream MCP tools: `await mcp.<server>.<tool>(args)`
+  - Downstream MCP tools: `await mcp.<server>.<tool>(args)` (hyphens in server/tool names sanitize `-` -> `_`, e.g. `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`)
   - Any tool by id:       `await tools.call(\"<name>\", args)`
   - Parallel calls:       `await Promise.all([...])`; `console.log(...)` -> `logs[]`
 - `codemode inspect` -> JSON snapshot of active slots, grants, schemas, and admissions.
 
 ## 2. Authoring plugins (Evolutionary AX)
 A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one with `codemode plugin new <dir> --slot <discover|execute|policy|shape>` (exact slot schemas, a `clay:prev` pass-through module, and a passing declared test pre-filled), verify it with `codemode plugin check <dir>`, then `codemode plugin install <dir>`:
-- Distribution: `codemode plugin list --available [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode plugin list` shows active plugins, one per line. `codemode plugin install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted. `codemode plugin check <dir>` runs the same admission checks as a dry run, without installing.
+- Distribution: `codemode plugin list --available [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode plugin list` shows active plugins, one per line. `codemode plugin install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted. `codemode plugin check <dir>` runs the same admission checks (submit plus throwaway activation, so `plugin check` == `plugin install` for load failures such as syntax errors with `tests: []`) as a dry run, without persisting or installing. `CODEMODE_GITHUB_BASE` overrides the `github:` clone base: the clone URL is `<base>/<owner>/<repo>.git` (default `https://github.com/<owner>/<repo>.git`).
 - Lifecycle: `codemode plugin remove <name>` (alias `codemode plugin rm <name>`) deactivates an active plugin; previous definitions return.
 - Auto-discovery: `<dir>/<slot>.js` becomes module `<slot>`; `<dir>/test/check.js` becomes module `\"test/check\"` (relative path, `.js` stripped).
 - Module entry: `export default async function main(input, effects) { ... }`
 - Slots & grants: `discover` (`catalog`), `execute` (`run_script`), `policy` (`call`), `shape` (grants: `[]`).
+- Blocking with `policy`: a `policy` plugin blocks a tool call by throwing (`throw new Error(...)`); the guest sees a rejected `tools.call(...)` / `mcp.<server>.<tool>(...)` promise (uncaught, `execute` reports `ok: false`).
 - `replaces`: `<slot>` swaps a slot; `extends`: `<slot>` wraps via `import prev from \"clay:prev\";` (`await prev(input)`).
 - Cross-slot calls: `import fn from \"clay:slot/<id>\";` (target runs with its own grants).
 - Schemas: `input_schema` and `output_schema` are required at top level and must match `slots.<slot>.input_schema` / `output_schema` from `codemode inspect`.
@@ -151,9 +158,13 @@ async fn dispatch() -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
+        "--version" | "-V" => {
+            println!("codemode {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "search" => cmd_search(&state_dir, demo, &rest[1..]).await,
         "execute" => cmd_execute(&state_dir, demo, &rest[1..]).await,
-        "inspect" => cmd_inspect(&state_dir, demo).await,
+        "inspect" => cmd_inspect(&state_dir, demo, &rest[1..]).await,
         "import" => cmd_import(&state_dir, &rest[1..]).await,
         "mcp" => cmd_mcp(&state_dir, demo).await,
         "plugin" => cmd_plugin(&state_dir, demo, global_index.as_deref(), &rest[1..]).await,
@@ -228,9 +239,7 @@ fn extract_global_flags(
 }
 
 async fn cmd_search(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err(format!("search requires a query\n{USAGE}"));
-    }
+    // No query defaults to "" (lists all tools).
     let query = args.join(" ");
     let runtime = build(state_dir, demo).await?;
     let result = runtime
@@ -602,12 +611,14 @@ async fn cmd_plugin_install(
             "plugin '{name}' rejected (requested capabilities: {badge}):\n{checks_text}"
         ));
     }
-    state::persist_overlay(state_dir, &plugin)?;
     println!("plugin '{name}' admitted");
     print!("{checks_text}");
     let admitted = report
         .into_admitted()
         .ok_or_else(|| format!("admission of '{name}' produced no token"))?;
+    // Activate BEFORE persisting anything: an activation (load)
+    // failure must never leave an orphan plugin file in
+    // <state-dir>/plugins/ (or a stack entry pointing at it).
     if let Err(error) = runtime.activate(admitted).await {
         state::append_history(
             state_dir,
@@ -615,6 +626,7 @@ async fn cmd_plugin_install(
         );
         return Err(format!("activating plugin '{name}' failed: {error}"));
     }
+    state::persist_overlay(state_dir, &plugin)?;
     state::write_stack(state_dir, &runtime.stack())?;
     state::append_history(
         state_dir,
@@ -643,9 +655,12 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
         .collect();
     let badge = dist::capabilities_badge(&requested);
     println!("plugin '{name}' ({mode} {slot}): requested capabilities: {badge}");
-    // Dry run: submit for admission only. Nothing is persisted
-    // (no plugin file, no stack write, no history) and nothing is
-    // activated, so `plugin list` is unchanged afterwards.
+    // Dry run: submit for admission, then activate on this
+    // per-process throwaway runtime (never persisted, never written
+    // to disk), so syntax/load failures with `tests: []` fail
+    // `plugin check` identically to `plugin install`. Nothing is
+    // persisted (no plugin file, no stack write, no history), so
+    // `plugin list` is unchanged afterwards.
     let report = runtime.submit(plugin).await;
     let checks_text = state::format_checks(&report);
     print!("{checks_text}");
@@ -655,34 +670,95 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
         ));
     }
     println!("plugin '{name}' admitted");
+    let admitted = report
+        .into_admitted()
+        .ok_or_else(|| format!("admission of '{name}' produced no token"))?;
+    if let Err(error) = runtime.activate(admitted).await {
+        return Err(format!("activating plugin '{name}' failed: {error}"));
+    }
     println!("plugin '{name}' passed check (not installed)");
     Ok(())
 }
 
 async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Result<(), String> {
     let name = OverlayName::new(name_arg).map_err(|error| error.to_string())?;
+    match build(state_dir, demo).await {
+        Ok(runtime) => {
+            // Fully qualified: `Arc<Runtime>` autoderefs to `Drop::drop`
+            // before `Runtime::drop` in method resolution.
+            Runtime::drop(&runtime, &name)
+                .await
+                .map_err(|error| match error {
+                    clay_core::Error::OverlayNotActive(not_active) => {
+                        format!("plugin '{not_active}' is not active")
+                    }
+                    other => format!("removing plugin '{name}' failed: {other}"),
+                })?;
+            state::write_stack(state_dir, &runtime.stack())?;
+            state::append_history(
+                state_dir,
+                json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
+            );
+            println!("removed '{name}'");
+            Ok(())
+        }
+        Err(build_error) => {
+            // Recovery: startup re-admission failed (e.g. a corrupt
+            // or tampered persisted plugin), so a normal build/drop
+            // cannot run. Edit <state-dir>/stack.json directly so a
+            // broken persisted plugin never bricks
+            // `codemode plugin remove <name>`.
+            let removed = state::remove_from_stack(state_dir, &name).map_err(|error| {
+                format!(
+                    "removing plugin '{name}' failed: {error} \
+                     (startup also failed: {build_error})"
+                )
+            })?;
+            if !removed {
+                return Err(format!("plugin '{name}' is not active"));
+            }
+            state::append_history(
+                state_dir,
+                json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
+            );
+            eprintln!(
+                "warning: startup failed ({build_error}); \
+                 removed '{name}' from {} directly",
+                state_dir.join("stack.json").display()
+            );
+            println!("removed '{name}'");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    let pretty = parse_inspect_args(args)?;
     let runtime = build(state_dir, demo).await?;
-    // Fully qualified: `Arc<Runtime>` autoderefs to `Drop::drop`
-    // before `Runtime::drop` in method resolution.
-    Runtime::drop(&runtime, &name)
-        .await
-        .map_err(|error| format!("removing plugin '{name}' failed: {error}"))?;
-    state::write_stack(state_dir, &runtime.stack())?;
-    state::append_history(
-        state_dir,
-        json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
-    );
-    println!("removed '{name}'");
+    let text = if pretty {
+        serde_json::to_string_pretty(&runtime.inspect())
+            .map_err(|error| format!("inspect failed: {error}"))?
+    } else {
+        runtime
+            .inspect_json()
+            .map_err(|error| format!("inspect failed: {error}"))?
+    };
+    println!("{text}");
     Ok(())
 }
 
-async fn cmd_inspect(state_dir: &Path, demo: bool) -> Result<(), String> {
-    let runtime = build(state_dir, demo).await?;
-    let text = runtime
-        .inspect_json()
-        .map_err(|error| format!("inspect failed: {error}"))?;
-    println!("{text}");
-    Ok(())
+/// `inspect` arguments: optional `--pretty` (indented JSON); anything
+/// else is an unknown flag.
+fn parse_inspect_args(args: &[String]) -> Result<bool, String> {
+    let mut pretty = false;
+    for arg in args {
+        if arg == "--pretty" {
+            pretty = true;
+        } else {
+            return Err(format!("inspect: unknown flag '{arg}'\n{USAGE}"));
+        }
+    }
+    Ok(pretty)
 }
 
 fn print_stack(runtime: &Runtime) {
@@ -762,6 +838,13 @@ mod tests {
     }
 
     #[test]
+    fn inspect_args_parse_pretty_flag() {
+        assert!(!parse_inspect_args(&[]).unwrap());
+        assert!(parse_inspect_args(&strings(&["--pretty"])).unwrap());
+        assert!(parse_inspect_args(&strings(&["--bogus"])).is_err());
+    }
+
+    #[test]
     fn state_dir_and_demo_flags_are_extracted_anywhere() {
         let (dir, demo, index_path, rest) =
             extract_global_flags(&strings(&["--state-dir", "/tmp/s", "search", "kv"])).unwrap();
@@ -814,7 +897,7 @@ mod tests {
     #[test]
     fn usage_lists_only_the_seven_top_level_commands() {
         for command in [
-            "search <query>",
+            "search [query]",
             "execute <code>",
             "import <path>",
             "inspect",
@@ -851,6 +934,9 @@ mod tests {
             );
         }
         assert!(PLUGIN_USAGE.contains("alias: rm"));
+        assert!(PLUGIN_USAGE.contains("CODEMODE_GITHUB_BASE"));
+        assert!(PLUGIN_USAGE.contains("<base>/<owner>/<repo>.git"));
+        assert!(USAGE.contains("--version"));
         assert!(!PLUGIN_USAGE.to_lowercase().contains("overlay"));
     }
 
@@ -868,6 +954,10 @@ mod tests {
         assert!(SKILL_TEXT.contains("codemode plugin check"));
         assert!(SKILL_TEXT.contains("codemode plugin remove"));
         assert!(SKILL_TEXT.contains("codemode plugin rm"));
+        assert!(SKILL_TEXT.contains("throw new Error(...)"));
+        assert!(SKILL_TEXT.contains("sanitize `-` -> `_`"));
+        assert!(SKILL_TEXT.contains("CODEMODE_GITHUB_BASE"));
+        assert!(SKILL_TEXT.contains("<base>/<owner>/<repo>.git"));
         assert!(!SKILL_TEXT.contains("codemode install"));
         assert!(!SKILL_TEXT.contains("codemode new"));
         assert!(!SKILL_TEXT.contains("codemode index"));

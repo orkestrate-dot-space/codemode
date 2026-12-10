@@ -715,11 +715,11 @@ fn wrap_guest_code(code: &str, tool_names: &[String]) -> String {
            warn: (...args) => { logs.push(args.map(__fmt).join(\" \")); },\n\
            error: (...args) => { logs.push(args.map(__fmt).join(\" \")); }\n\
          };\n\
-         const tools = {\n\
+         const tools = Object.freeze({\n\
            call: async (name, args) => {\n\
              return await effects.tool_call({ tool: name, args: args === undefined ? null : args });\n\
            }\n\
-         };\n",
+         });\n",
     );
     source.push_str(&mcp_namespace_js(tool_names));
     source.push_str(
@@ -761,7 +761,7 @@ async fn run_script(
             Value::Null,
             Vec::new(),
             Some(format!(
-                "run_script: unsupported language '{language}' (v0.1 supports \"js\" / \"javascript\")"
+                "run_script: unsupported language '{language}' (supports only \"js\" / \"javascript\")"
             )),
             elapsed_ms(),
             0,
@@ -793,72 +793,113 @@ async fn run_script(
     // internal `tool_call` effect, whose handler re-enters the
     // parent runtime's `policy` slot. The guest never sees the
     // parent effect table, the tool registry, or any ambient global.
+    // Every guest setup failure (effect registration, slot/base
+    // construction, compose, load) is reported in the envelope with
+    // `ok: false`, never as an effect error: `execute` -> `shape`
+    // must always yield a well-formed ScriptResult (e.g. a guest
+    // `await import("clay:prev")` fails compose here).
+    let fail = |message: String| {
+        script_envelope(
+            false,
+            Value::Null,
+            Vec::new(),
+            Some(message),
+            elapsed_ms(),
+            tool_calls.load(Ordering::SeqCst),
+        )
+    };
+
     let guest_table = EffectTable::new(100);
     {
         let parent_slot = parent.clone();
         let counter = Arc::clone(&tool_calls);
-        guest_table
-            .register(
-                EffectSpec::new(
-                    effect_name("tool_call").map_err(Error::InvokeFailed)?,
-                    capability_id("tool-call").map_err(Error::InvokeFailed)?,
-                    call_input_schema(),
-                    json!({}),
-                    RollbackClass::NonRollbackable,
-                ),
-                async_effect_handler(move |call_input: Value| {
-                    let parent_slot = parent_slot.clone();
-                    let counter = Arc::clone(&counter);
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        let tool = call_input
-                            .get("tool")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                Error::InvokeFailed(
-                                    "tool_call: input.tool must be a string".to_string(),
-                                )
-                            })?
-                            .to_string();
-                        let args = call_input.get("args").cloned().unwrap_or(Value::Null);
-                        let runtime = parent_slot.get().ok_or_else(|| {
+        let tool_call_effect = match effect_name("tool_call") {
+            Ok(name) => name,
+            Err(error) => return Ok(fail(format!("run_script: {error}"))),
+        };
+        let tool_call_capability = match capability_id("tool-call") {
+            Ok(id) => id,
+            Err(error) => return Ok(fail(format!("run_script: {error}"))),
+        };
+        if let Err(error) = guest_table.register(
+            EffectSpec::new(
+                tool_call_effect,
+                tool_call_capability,
+                call_input_schema(),
+                json!({}),
+                RollbackClass::NonRollbackable,
+            ),
+            async_effect_handler(move |call_input: Value| {
+                let parent_slot = parent_slot.clone();
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let tool = call_input
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
                             Error::InvokeFailed(
-                                "run_script: parent runtime is not wired (RuntimeSlot empty)"
-                                    .to_string(),
+                                "tool_call: input.tool must be a string".to_string(),
                             )
-                        })?;
-                        runtime
-                            .invoke(&base::policy_id(), json!({"tool": tool, "args": args}))
-                            .await
-                            .map_err(|error| {
-                                Error::InvokeFailed(format!(
-                                    "policy invoke for tool '{tool}' failed: {error}"
-                                ))
-                            })
-                    }
-                }),
-            )
-            .map_err(|error| Error::InvokeFailed(error.to_string()))?;
+                        })?
+                        .to_string();
+                    let args = call_input.get("args").cloned().unwrap_or(Value::Null);
+                    let runtime = parent_slot.get().ok_or_else(|| {
+                        Error::InvokeFailed(
+                            "run_script: parent runtime is not wired (RuntimeSlot empty)"
+                                .to_string(),
+                        )
+                    })?;
+                    runtime
+                        .invoke(&base::policy_id(), json!({"tool": tool, "args": args}))
+                        .await
+                        .map_err(|error| {
+                            Error::InvokeFailed(format!(
+                                "policy invoke for tool '{tool}' failed: {error}"
+                            ))
+                        })
+                }
+            }),
+        ) {
+            return Ok(fail(format!(
+                "run_script: guest effect registration failed: {error}"
+            )));
+        }
     }
 
-    let main_id = ModuleId::new("main").map_err(|error| Error::InvokeFailed(error.to_string()))?;
-    let guest_slot = Slot::new(
+    let main_id = match ModuleId::new("main") {
+        Ok(id) => id,
+        Err(error) => return Ok(fail(format!("run_script: {error}"))),
+    };
+    let tool_call_grant_effect = match effect_name("tool_call") {
+        Ok(name) => name,
+        Err(error) => return Ok(fail(format!("run_script: {error}"))),
+    };
+    let guest_slot = match Slot::new(
         main_id.clone(),
         Module::js(main_id.clone(), wrap_guest_code(&code, &tool_names)),
         json!({}),
         json!({}),
-        vec![CapabilityGrant::new(
-            effect_name("tool_call").map_err(Error::InvokeFailed)?,
-            json!(null),
-        )],
+        vec![CapabilityGrant::new(tool_call_grant_effect, json!(null))],
         100,
-    )
-    .map_err(|error| Error::InvokeFailed(error.to_string()))?;
-    let guest_base =
-        Base::new(vec![guest_slot]).map_err(|error| Error::InvokeFailed(error.to_string()))?;
-    let stack = Arc::new(
-        compose(&guest_base, &[]).map_err(|error| Error::InvokeFailed(error.to_string()))?,
-    );
+    ) {
+        Ok(slot) => slot,
+        Err(error) => {
+            return Ok(fail(format!("run_script: guest slot failed: {error}")));
+        }
+    };
+    let guest_base = match Base::new(vec![guest_slot]) {
+        Ok(base) => base,
+        Err(error) => {
+            return Ok(fail(format!("run_script: guest base failed: {error}")));
+        }
+    };
+    let stack = match compose(&guest_base, &[]) {
+        Ok(composed) => Arc::new(composed),
+        Err(error) => {
+            return Ok(fail(format!("run_script: guest compose failed: {error}")));
+        }
+    };
 
     let isolate = QuickJsIsolate::new();
     let generation = match isolate.load(stack, guest_table, guest_limits()).await {

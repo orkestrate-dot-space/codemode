@@ -231,15 +231,15 @@ pub fn parse_import_config(text: &str) -> Result<ImportedServers, String> {
                 entry.get("url").is_some() || matches!(declared_type, "http" | "sse" | "remote");
             let Some((command_text, args)) = command else {
                 // No command: a remote (http/sse) entry we cannot run.
-                imported.notices.push(format!(
-                    "skipping non-stdio server '{name}' (stdio only in v0.1)"
-                ));
+                imported
+                    .notices
+                    .push(format!("skipping non-stdio server '{name}' (stdio only)"));
                 continue;
             };
             if non_stdio {
-                imported.notices.push(format!(
-                    "skipping non-stdio server '{name}' (stdio only in v0.1)"
-                ));
+                imported
+                    .notices
+                    .push(format!("skipping non-stdio server '{name}' (stdio only)"));
                 continue;
             }
             if name.is_empty()
@@ -697,7 +697,7 @@ mod tests {
         assert!(imported
             .notices
             .iter()
-            .any(|n| n == "skipping non-stdio server 'remote1' (stdio only in v0.1)"));
+            .any(|n| n == "skipping non-stdio server 'remote1' (stdio only)"));
         assert!(imported
             .notices
             .iter()

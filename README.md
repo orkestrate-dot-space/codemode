@@ -73,10 +73,10 @@ prints the command list.
 
 | Command | What it does |
 |---|---|
-| `search <query>` | Search tool name/description by substring (empty query = all tools). Prints `{tools: [...]}` JSON. |
+| `search [query]` | Search tool name/description by substring (no query / empty query = all tools). Prints `{tools: [...]}` JSON. |
 | `execute <code> [--lang js]` | Run JavaScript in the sandbox. Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
 | `import <path>` | Import downstream stdio MCP servers from a client config into `<state-dir>/servers.json` (see "Downstream stdio MCP servers" below). |
-| `inspect` | Print the runtime snapshot JSON: active plugins, every slot with its grants and layer chain, and admission history. |
+| `inspect [--pretty]` | Print the runtime snapshot JSON (indented with `--pretty`): active plugins, every slot with its grants and layer chain, and admission history. |
 | `mcp` | Run the stdio JSON-RPC MCP server (next-but-one section). |
 | `skill` | Print a compact agent cheat-sheet for using and extending codemode. |
 | `plugin <subcommand>` | Manage plugins (next table; `codemode plugin --help` prints the same). |
@@ -90,7 +90,7 @@ Plugin subcommands:
 | `plugin install <source> [--index <path>]` | Install a plugin from a local directory, a `github:owner/repo[/subpath][@ref]` source, or a short index name. Prints the requested capabilities and the four admission checks; activates only if admitted (non-zero exit on rejection). |
 | `plugin remove <name>` (alias `plugin rm <name>`) | Remove an active plugin; previous definitions return (effects already performed are not undone). |
 | `plugin new <dir> --slot <slot>` | Scaffold a plugin directory (`manifest.json` with the slot's exact schemas, a `<slot>.js` pass-through, and a passing `test/check.js`). Slot is one of `discover|execute|policy|shape`. |
-| `plugin check <dir>` | Dry-run admission for a plugin directory: prints the four checks (schema, capability, budget, declared tests) and exits 0 on pass / non-zero on rejection, without persisting or activating anything. |
+| `plugin check <dir>` | Dry-run admission for a plugin directory: prints the four checks (schema, capability, budget, declared tests), then throwaway-activates on a per-process runtime, and exits 0 on pass / non-zero on rejection — without persisting or installing anything. |
 
 The ScriptResult envelope every `execute` returns has exactly these
 keys: `{ok, value, logs, error, stats: {duration_ms, tool_calls}}`.
@@ -233,7 +233,7 @@ only the imported servers' tools:
 ./target/debug/codemode --state-dir /tmp/clay-codemode-smoke import ~/.claude.json
 # Skips itself (`codemode`) and every non-stdio
 # (url/http/sse) entry with a stderr notice, e.g.
-#   skipping non-stdio server 'remote1' (stdio only in v0.1)
+#   skipping non-stdio server 'remote1' (stdio only)
 # and merges the rest into <state-dir>/servers.json with ${VAR} /
 # {env:VAR} placeholders preserved unexpanded.
 ```
@@ -241,7 +241,7 @@ only the imported servers' tools:
 Then `search` lists the downstream tools namespaced as
 `"<server>/<tool>"` (e.g. `"github/list_issues"`, `read_only` taken
 from the server's `annotations.readOnlyHint`), and guest scripts get
-a frozen **`mcp.<server>.<tool>(args)`** proxy next to `tools` —
+a frozen **`mcp.<server>.<tool>(args)`** proxy next to `tools` (hyphenated server/tool names sanitize `-` -> `_`, so `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`) —
 each proxy function is exactly `tools.call("<server>/<tool>", args)`,
 so every downstream call still routes through the `policy` slot and
 the `call` effect (`policy/read-only` blocks a mutating
@@ -258,7 +258,7 @@ environment only in host memory at spawn time (first catalog/call
 for that server; 10s per RPC): expanded values are never written to
 `servers.json`, never returned by `search`, and never visible to
 guest JS or `inspect`. There is no HTTP, daemon, or OAuth support —
-stdio servers only (v0.1).
+stdio servers only.
 
 ## State dir and re-admission (no trusted restore)
 
@@ -276,8 +276,9 @@ admission path before doing anything else. Nothing is
 trusted from disk: if someone tampers with a persisted plugin, the
 next startup refuses to run and prints the failing admission check.
 There is deliberately no force flag — restore the file, remove the
-plugin (`plugin remove` needs a working startup, so edit `stack.json`), or
-delete the state dir.
+plugin (`plugin remove <name>` recovers even when startup re-admission
+fails: it falls back to editing `stack.json` directly, and the startup
+error itself prints that recovery hint), or delete the state dir.
 
 ## Distribution: `plugin list --available`, `plugin install`, `plugin new`, and `plugin check`
 
@@ -315,8 +316,13 @@ Either way, `plugin install` then runs Clay admission, prints the
 plugin's requested capabilities and the four admission checks
 (schema, capability, budget, tests), and activates the plugin **only
 if admitted** — a rejection exits non-zero and leaves the active list
-unchanged. `plugin check <dir>` runs the same admission checks as a
-dry run against a local directory, without persisting or activating.
+unchanged. `plugin install` activates before persisting, so a load
+failure leaves no orphan file in `<state-dir>/plugins/`.
+`CODEMODE_GITHUB_BASE` overrides the `github:` clone base: the clone
+URL is `<base>/<owner>/<repo>.git` (default
+`https://github.com/<owner>/<repo>.git`). `plugin check <dir>` runs the
+same admission checks (submit plus throwaway activation) as a dry run
+against a local directory, without persisting or installing.
 
 Scaffold a new plugin instead of hand-writing its manifest:
 
@@ -448,11 +454,12 @@ $BIN --state-dir /tmp/clay-codemode-smoke inspect        # slots, grants, layer 
 $BIN --state-dir /tmp/clay-codemode-smoke plugin remove discover/ts-compact
 ```
 
-`plugin install` admits, persists, and activates in one step (a failed
-load leaves the previous generation serving); installing an
+`plugin install` admits, activates, and persists in one step (it
+activates before persisting, so a failed load leaves no orphan file
+and the previous generation serving); installing an
 already-active name is refused (remove it first with
 `plugin remove`). `plugin check <dir>` runs the same admission checks
-without persisting or activating anything.
+(submit plus throwaway activation) without persisting anything.
 
 ## The five starter plugins
 
@@ -485,7 +492,9 @@ existing consumers keep working.
 `extends` `policy`, grants `{call}` (declared; allowed calls forward
 through `clay:prev`, which runs the base policy under its own grants).
 Tools matching `delete_*`, `write_*`, `put_*`, or `kv_put` are rejected
-before they can reach the `call` effect, with a self-correcting error:
+before they can reach the `call` effect, with a self-correcting error
+(`policy` plugins block a tool call by throwing — `throw new Error(...)`
+— which the guest sees as a rejected `tools.call(...)` promise):
 
 ```sh
 $BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/policy/read-only

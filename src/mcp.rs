@@ -37,7 +37,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "execute",
-                "description": "Run a JavaScript snippet in the codemode sandbox. The snippet may `await tools.call(name, args)` and use console.log/warn/error; it returns a ScriptResult {ok, value, logs, error, stats}.",
+                "description": "Run a JavaScript snippet in the codemode sandbox. The snippet may `await mcp.<server>.<tool>(args)` for downstream tools (hyphens in server/tool names sanitize `-` -> `_`, e.g. `mcp.my_server.list_issues(args)`), `await tools.call(name, args)` for any tool, `await Promise.all([...])` for parallel calls, and `console.log(...)` (also warn/error); it returns a ScriptResult {ok, value, logs, error, stats}.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

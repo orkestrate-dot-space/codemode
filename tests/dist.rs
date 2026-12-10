@@ -723,3 +723,156 @@ fn plugin_help_prints_plugin_usage_and_top_level_help_is_clean() {
     }
     assert!(top.stdout.contains("plugin <subcommand>"));
 }
+
+#[test]
+fn plugin_check_rejects_syntax_error_with_no_tests_and_install_leaves_no_orphan() {
+    fn count_json_files(dir: &Path) -> usize {
+        if !dir.exists() {
+            return 0;
+        }
+        let mut count = 0;
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                count += count_json_files(&path);
+            } else if path.extension().is_some_and(|ext| ext == "json") {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    let scratch = TempDir::new("syntax-check");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("broken-shape");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({
+        "name": "shape/broken-syntax",
+        "version": "0.1.0",
+        "replaces": "shape",
+        "required_capabilities": [],
+        "input_schema": base::script_result_schema(),
+        "output_schema": base::script_result_schema(),
+        "tests": []
+    });
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("shape.js"),
+        "this is {{{ not valid javascript !!!\n",
+    )
+    .unwrap();
+
+    // With `tests: []`, admission (`submit`) passes vacuously; only
+    // activation (load) catches the syntax error. `plugin check`
+    // must therefore fail identically to `plugin install`.
+    let checked = run_cli(&state, &["plugin", "check", dir.to_str().unwrap()]);
+    assert!(
+        !checked.success,
+        "plugin check admitted a syntax-error plugin: {}",
+        checked.combined()
+    );
+    assert!(
+        checked.combined().contains("activating plugin"),
+        "plugin check must dry-run activation:\n{}",
+        checked.combined()
+    );
+    assert_eq!(
+        count_json_files(&state.join("plugins")),
+        0,
+        "plugin check persisted an orphan plugin file"
+    );
+
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(
+        !installed.success,
+        "plugin install admitted a syntax-error plugin: {}",
+        installed.combined()
+    );
+    assert!(
+        installed.combined().contains("activating plugin"),
+        "install activation failure:\n{}",
+        installed.combined()
+    );
+    assert_eq!(
+        count_json_files(&state.join("plugins")),
+        0,
+        "plugin install left an orphan file in <state-dir>/plugins/"
+    );
+    assert!(
+        !state
+            .join("plugins")
+            .join("shape")
+            .join("broken-syntax.json")
+            .exists(),
+        "orphan persisted submission for the broken plugin"
+    );
+    assert_eq!(plugin_list_text(&state), "(base only)");
+}
+
+#[test]
+fn plugin_remove_recovers_from_corrupt_persisted_plugin() {
+    let scratch = TempDir::new("corrupt-remove");
+    let state = scratch.path().join("state");
+
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+
+    // Corrupt the persisted submission: normal startup now fails
+    // re-admission, which must not brick `plugin remove`.
+    let persisted = state.join("plugins").join("policy").join("read-only.json");
+    assert!(persisted.is_file(), "persisted plugin not found");
+    fs::write(&persisted, "not json {{{ corrupt").unwrap();
+    let bricked = run_cli(&state, &["plugin", "list"]);
+    assert!(
+        !bricked.success,
+        "corrupt persisted plugin should fail startup:\n{}",
+        bricked.combined()
+    );
+    assert!(
+        bricked
+            .combined()
+            .contains("codemode plugin remove policy/read-only"),
+        "startup error must carry the recovery hint:\n{}",
+        bricked.combined()
+    );
+    assert!(
+        bricked.combined().contains("stack.json"),
+        "startup error must name stack.json:\n{}",
+        bricked.combined()
+    );
+
+    let removed = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(
+        removed.success,
+        "plugin remove did not recover from a corrupt persisted plugin: {}",
+        removed.combined()
+    );
+    assert!(
+        removed.stdout.contains("removed 'policy/read-only'"),
+        "remove prints the removed plugin: {}",
+        removed.stdout
+    );
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    // Removing a plugin that is not active names the plugin, with no
+    // internal "overlay" jargon.
+    let again = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(!again.success, "removing an inactive plugin succeeded");
+    assert!(
+        again
+            .combined()
+            .contains("plugin 'policy/read-only' is not active"),
+        "inactive-plugin message: {}",
+        again.combined()
+    );
+    assert!(
+        !again.combined().to_lowercase().contains("overlay"),
+        "inactive-plugin message leaks internal jargon: {}",
+        again.combined()
+    );
+}

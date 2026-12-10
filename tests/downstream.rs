@@ -162,7 +162,7 @@ fn downstream_import_search_execute_policy_and_no_secret_leaks() {
     assert!(
         imported
             .stderr
-            .contains("skipping non-stdio server 'remote1' (stdio only in v0.1)"),
+            .contains("skipping non-stdio server 'remote1' (stdio only)"),
         "http skip notice on stderr: {}",
         imported.stderr
     );

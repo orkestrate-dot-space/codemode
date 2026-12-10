@@ -194,6 +194,21 @@ pub fn write_stack(state: &Path, names: &[OverlayName]) -> Result<(), String> {
         .map_err(|error| format!("cannot write stack file: {error}"))
 }
 
+/// Recovery path for `plugin remove`: edit `<state-dir>/stack.json`
+/// directly (no runtime build, so a corrupt/tampered persisted
+/// plugin cannot brick removal). Returns `Ok(true)` when `name` was
+/// in the active list and was removed, `Ok(false)` when it was not
+/// active.
+pub fn remove_from_stack(state: &Path, name: &OverlayName) -> Result<bool, String> {
+    let mut active = read_stack(state)?;
+    let Some(position) = active.iter().position(|candidate| candidate == name) else {
+        return Ok(false);
+    };
+    active.remove(position);
+    write_stack(state, &active)?;
+    Ok(true)
+}
+
 pub fn load_persisted_overlay(state: &Path, name: &OverlayName) -> Result<Overlay, String> {
     let primary = plugin_path(state, name);
     let legacy = legacy_plugin_path(state, name);
@@ -307,8 +322,13 @@ pub async fn build_runtime_with_registry(
     let runtime = build_in_memory_runtime(registry).await?;
 
     for name in &active_names {
-        let plugin = load_persisted_overlay(state, name)
-            .map_err(|error| format!("startup re-admission failed: {error}"))?;
+        let plugin = load_persisted_overlay(state, name).map_err(|error| {
+            format!(
+                "startup re-admission failed: {error}; recovery: \
+                 run 'codemode plugin remove {name}' or edit {}",
+                stack_path(state).display()
+            )
+        })?;
         let report = runtime.submit(plugin).await;
         if !report.is_admitted() {
             let detail = format_checks(&report);
@@ -324,14 +344,24 @@ pub async fn build_runtime_with_registry(
             );
             return Err(format!(
                 "startup re-admission of active plugin '{name}' failed; \
-                 refusing to run on a tampered or stale persisted stack:\n{detail}"
+                 refusing to run on a tampered or stale persisted stack; recovery: \
+                 run 'codemode plugin remove {name}' or edit {}:\n{detail}",
+                stack_path(state).display()
             ));
         }
-        let admitted = report
-            .into_admitted()
-            .ok_or_else(|| format!("startup re-admission of '{name}' produced no token"))?;
+        let admitted = report.into_admitted().ok_or_else(|| {
+            format!(
+                "startup re-admission of '{name}' produced no token; recovery: \
+                 run 'codemode plugin remove {name}' or edit {}",
+                stack_path(state).display()
+            )
+        })?;
         runtime.activate(admitted).await.map_err(|error| {
-            format!("startup re-admission of active plugin '{name}' failed to activate: {error}")
+            format!(
+                "startup re-admission of active plugin '{name}' failed to activate: {error}; \
+                 recovery: run 'codemode plugin remove {name}' or edit {}",
+                stack_path(state).display()
+            )
         })?;
     }
     Ok(runtime)

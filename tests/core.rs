@@ -400,6 +400,12 @@ struct CliOutcome {
     stderr: String,
 }
 
+impl CliOutcome {
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+}
+
 fn run_cli(state_dir: &Path, args: &[&str]) -> CliOutcome {
     let output = Command::new(env!("CARGO_BIN_EXE_codemode"))
         .arg("--state-dir")
@@ -452,6 +458,99 @@ fn cli_search_and_execute() {
     let listed = run_cli(&state_dir, &["plugin", "list"]);
     assert!(listed.success, "plugin list failed: {}", listed.stderr);
     assert_eq!(listed.stdout.trim(), "(base only)");
+}
+
+#[test]
+fn cli_polish_frozen_tools_guest_envelope_version_search_and_inspect_pretty() {
+    let scratch = TempDir::new("cli-polish");
+    let state_dir = scratch.path().join("state");
+
+    // `tools` is frozen in the guest, like `mcp`.
+    let frozen = run_cli(&state_dir, &["execute", "return Object.isFrozen(tools);"]);
+    assert!(frozen.success, "execute failed: {}", frozen.stderr);
+    let frozen_result: Value =
+        serde_json::from_str(frozen.stdout.trim()).expect("execute prints JSON");
+    assert_eq!(frozen_result["ok"], json!(true));
+    assert_eq!(frozen_result["value"], json!(true));
+
+    // A guest compose failure (`clay:prev` is only for extends
+    // layers) is returned inside the ScriptResult envelope with
+    // exit 0, not as a CLI/execute failure.
+    let prev = run_cli(
+        &state_dir,
+        &["execute", r#"await import("clay:prev"); return 1;"#],
+    );
+    assert!(
+        prev.success,
+        "guest clay:prev failure must exit 0 with an envelope: {}",
+        prev.combined()
+    );
+    let prev_result: Value = serde_json::from_str(prev.stdout.trim()).expect("execute prints JSON");
+    assert_eq!(
+        prev_result["ok"],
+        json!(false),
+        "prev result: {prev_result}"
+    );
+    assert_eq!(prev_result["value"], json!(null));
+    assert_eq!(prev_result["stats"]["tool_calls"], json!(0));
+    let prev_error = prev_result["error"].as_str().expect("error message");
+    assert!(
+        prev_error.contains("clay:prev"),
+        "error names the failed import: {prev_error}"
+    );
+
+    // `--version` / `-V` print `codemode 0.3.2` (the crate version).
+    let expected_version = format!("codemode {}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(expected_version, "codemode 0.3.2");
+    for flag in ["--version", "-V"] {
+        let out = run_cli(&state_dir, &[flag]);
+        assert!(out.success, "{flag} failed: {}", out.combined());
+        assert_eq!(out.stdout.trim(), expected_version);
+    }
+
+    // `search` with no query defaults to "" and lists all tools.
+    let searched = run_cli(&state_dir, &["search"]);
+    assert!(
+        searched.success,
+        "search with no arg failed: {}",
+        searched.combined()
+    );
+    let searched_json: Value =
+        serde_json::from_str(searched.stdout.trim()).expect("search prints JSON");
+    let names = tool_names(&searched_json);
+    assert!(names.contains(&"math_add".to_string()), "tools: {names:?}");
+    assert!(names.contains(&"kv_get".to_string()), "tools: {names:?}");
+
+    // `inspect --pretty` prints indented (valid) JSON.
+    let inspected = run_cli(&state_dir, &["inspect", "--pretty"]);
+    assert!(
+        inspected.success,
+        "inspect --pretty failed: {}",
+        inspected.combined()
+    );
+    assert!(
+        inspected.stdout.contains("\n  \""),
+        "inspect --pretty is not indented:\n{}",
+        inspected.stdout
+    );
+    let inspected_json: Value =
+        serde_json::from_str(&inspected.stdout).expect("inspect --pretty prints JSON");
+    assert!(inspected_json["slots"].is_object());
+    assert_eq!(inspected_json["active_overlays"], json!([]));
+
+    // The unsupported-language envelope carries no stale version wording.
+    let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", "python"]);
+    assert!(lang.success, "execute --lang failed: {}", lang.stderr);
+    let rejected: Value = serde_json::from_str(lang.stdout.trim()).expect("execute prints JSON");
+    let rejected_error = rejected["error"].as_str().expect("error message");
+    assert!(
+        rejected_error.contains("unsupported language"),
+        "rejected: {rejected}"
+    );
+    assert!(
+        !rejected_error.contains("v0.1"),
+        "stale version wording in error: {rejected_error}"
+    );
 }
 
 // -- MCP stdio round-trip (sync: drives the compiled binary) ------------------
@@ -568,6 +667,23 @@ fn mcp_stdio_round_trip() {
     assert_eq!(names, ["search", "execute"]);
     assert_eq!(tools[0]["inputSchema"]["required"], json!(["query"]));
     assert_eq!(tools[1]["inputSchema"]["required"], json!(["code"]));
+    // The execute tool description teaches MCP-only agents the guest
+    // surface: the frozen `mcp.*` proxy, `tools.call`, parallel
+    // calls, and console.log.
+    let execute_description = tools[1]["description"]
+        .as_str()
+        .expect("execute description");
+    for needle in [
+        "await mcp.<server>.<tool>(args)",
+        "await tools.call(name, args)",
+        "await Promise.all([...])",
+        "console.log(...)",
+    ] {
+        assert!(
+            execute_description.contains(needle),
+            "tools/list execute description missing {needle:?}:\n{execute_description}"
+        );
+    }
 
     // tools/call search
     client.send(&json!({
