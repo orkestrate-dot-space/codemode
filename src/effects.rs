@@ -242,7 +242,7 @@ impl ToolRegistry {
                 ToolDescriptor {
                     name: "delete_item".to_string(),
                     description:
-                        "Delete a key from the demo key-value store (destructive; policy overlays may block it)"
+                        "Delete a key from the demo key-value store (destructive; policy plugins may block it)"
                             .to_string(),
                     input_schema: json!({
                         "type": "object",

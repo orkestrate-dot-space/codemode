@@ -1,4 +1,4 @@
-//! `codemode`: Codemode v0.3.0 core built on Clay v0.0.2.
+//! `codemode`: Codemode v0.3.1 core built on Clay v0.0.2.
 //!
 //! A single-tool-shaped component: agents discover tools with
 //! `search`, then run a short JavaScript script with `execute`. The
@@ -11,16 +11,20 @@
 //! including namespaced tools from imported downstream stdio MCP
 //! servers (see [`downstream`]).
 //! Nothing in a guest script can reach a tool except through that
-//! path, and overlays reshape `discover` / `execute` / `policy` /
+//! path, and plugins reshape `discover` / `execute` / `policy` /
 //! `shape` only through Clay admission (including re-admission of
-//! persisted overlays on every startup — see [`state`]).
+//! persisted plugins on every startup — see [`state`]). Plugin
+//! distribution (index, install source resolution, scaffolding) lives
+//! in [`dist`].
 
 pub mod base;
+pub mod dist;
 pub mod downstream;
 pub mod effects;
 pub mod mcp;
 pub mod state;
 
+pub use dist::{IndexEntry, ResolvedPlugin};
 pub use downstream::{DownstreamPool, DownstreamServerDef};
 pub use effects::{RuntimeSlot, ToolDescriptor, ToolProvider, ToolRegistry};
 pub use state::{

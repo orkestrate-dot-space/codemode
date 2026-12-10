@@ -1,5 +1,5 @@
 //! The immutable codemode base: four slots — `discover`, `execute`,
-//! `policy`, `shape` (I4 — overlays replace slot modules; nothing
+//! `policy`, `shape` (I4 — plugins replace slot modules; nothing
 //! mutates the base).
 //!
 //! - `discover` is granted `catalog` only. It queries the catalog
@@ -10,13 +10,13 @@
 //!   (cross-slot call A3: `shape` runs under its own grants — none).
 //! - `policy` is granted `call` only. It takes `{tool, args}` and
 //!   forwards to the `call` effect. This is the sole path from any
-//!   guest script to a registered tool: overlays replacing `policy`
+//!   guest script to a registered tool: plugins replacing `policy`
 //!   can allowlist/blocklist tools, and no guest code can skip it.
 //! - `shape` is granted **nothing** (empty capability set). It only
 //!   normalizes/passes through the `ScriptResult` envelope, so it
 //!   can never call `call` or `run_script` itself.
 //!
-//! Slot schemas here are authoritative: an overlay manifest must
+//! Slot schemas here are authoritative: a plugin manifest must
 //! declare schemas exactly equal to its target slot's (2.1).
 
 use clay_core::{Base, CapabilityGrant, EffectName, Module, ModuleId, Slot, Version};
@@ -249,7 +249,7 @@ pub fn build_base() -> Result<Base, String> {
 
     Base::new_named(
         "codemode",
-        Version::new(0, 3, 0),
+        Version::new(0, 3, 1),
         vec![discover_slot, execute_slot, policy_slot, shape_slot],
     )
     .map_err(|error| error.to_string())

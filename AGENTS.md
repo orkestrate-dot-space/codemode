@@ -1,6 +1,6 @@
 # Codemode — agent instructions
 
-Standalone `codemode` crate (v0.3.0): a single-tool MCP gateway over
+Standalone `codemode` crate (v0.3.1): a single-tool MCP gateway over
 Clay. Agents `search` for tools, then run a short JavaScript script
 with `execute`; every `tools.call(...)` (and every frozen
 `mcp.<server>.<tool>(...)` proxy call, which is exactly
@@ -23,22 +23,36 @@ env, `eval`, or timers).
   skipping self-references (name or command token `codemode`) and
   non-stdio entries.
 - `src/state.rs` — `--state-dir` persistence (`stack.json`,
-  `overlays/<name>.json`, `servers.json`, `history.jsonl`) and
+  `plugins/<name>.json`, `servers.json`, `history.jsonl`) and
   runtime builders. `build_runtime` = empty registry (real-user
   default); `build_demo_runtime` = built-in demo tools.
-- `src/main.rs` — CLI (`search`, `execute`, `submit`, `activate`,
-  `drop`, `inspect`, `stack`, `import`, `mcp`). `--state-dir` and
-  `--demo` are recognized anywhere around the subcommand; `--demo`
-  registers the built-in demo tools, otherwise the registry is empty
-  and only imported downstream tools are visible.
+- `src/dist.rs` — plugin distribution: the embedded starter-plugin
+  index (`index.json` via `include_str!`), `github:` source parsing and
+  `git clone --depth 1` into a temp dir (cleanup on drop), install
+  source resolution (local dir → `github:` → index name; relative
+  index sources resolve against the `--index` file's directory, the
+  CWD, then the build-time repo root, with a GitHub fallback to this
+  repo at the running version for the embedded index), and `new`
+  scaffolding (exact `base.rs` slot schemas + a passing declared test).
+- `src/main.rs` — CLI (`search`, `execute`, `index`, `install`, `new`,
+  `submit`, `activate`, `drop`, `inspect`, `stack`, `import`, `mcp`,
+  `skill`). `--state-dir` and `--demo` are recognized anywhere around
+  the subcommand; `--demo` registers the built-in demo tools,
+  otherwise the registry is empty and only imported downstream tools
+  are visible. Public copy says **Plugin** (never the internal term);
+  `submit`/`activate` stay as advanced two-step forms of `install`.
 - `src/mcp.rs` — stdio JSON-RPC MCP server exposing `search` +
   `execute` over the same slots as the CLI.
-- `overlays/` — the five starter overlays (`discover/ts-compact`,
+- `index.json` — the five starter plugins (`name`, `version`, `slot`,
+  `mode`, `capabilities`, `description`, `source` = `plugins/<path>`),
+  embedded in the binary and readable via `--index <path>`.
+- `plugins/` — the five starter plugins (`discover/ts-compact`,
   `policy/read-only`, `policy/retry-idempotent`,
   `shape/truncate-8kb`, `lint/no-while-true`).
 - `tests/` — `core.rs` (in-process + CLI/MCP binary), `closed_loop.rs`
-  (five overlays across OS processes), `downstream.rs` (real import
-  flow; runs **without** `--demo` to prove no demo tools leak).
+  (five plugins across OS processes), `downstream.rs` (real import
+  flow; runs **without** `--demo` to prove no demo tools leak),
+  `dist.rs` (index/new/install/drop, rejection, local-git install).
   `core.rs` / `closed_loop.rs` pass `--demo` to the binary.
 
 ## Invariants
@@ -46,10 +60,14 @@ env, `eval`, or timers).
 - Depends on `clay-core` + `clay-isolate-quickjs` at Clay `v0.0.2`
   (git tag, `orkestrate-dot-space/clay`). The only other deps are
   `serde`, `serde_json`, `tokio` — do not add crates.
-- Never bypasses Clay admission: every persisted overlay is
+- Never bypasses Clay admission: every persisted plugin is
   re-admitted (`submit` + `activate`) on every startup; nothing from
   disk runs without passing schema/capability/budget/declared-test
-  checks. There is no trusted restore and no force flag.
+  checks. There is no trusted restore and no force flag. `install`
+  prints the requested capabilities + admission report and activates
+  only on admission; GitHub clones land in a temp dir removed on drop.
+  Persisted submissions live under `<state-dir>/plugins/<name>.json`
+  (the pre-v0.3.1 `overlays/` dir is still read as a fallback).
 - Host-only secrets: `${VAR}` / `{env:VAR}` placeholders expand from
   the host environment only in host memory at downstream spawn time.
   Expanded values are never persisted to `servers.json`, never

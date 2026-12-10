@@ -277,7 +277,7 @@ fn downstream_import_search_execute_policy_and_no_secret_leaks() {
     // through BOTH the mcp proxy and tools.call, while the
     // read-only downstream tool still flows through the same
     // policy layer (proving the proxy routes via policy, not around).
-    let overlay_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("overlays/policy/read-only");
+    let overlay_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/policy/read-only");
     let submitted = run_cli(&state_dir, &["submit", overlay_dir.to_str().unwrap()]);
     assert!(
         submitted.success,

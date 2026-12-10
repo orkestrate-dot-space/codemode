@@ -3,7 +3,7 @@
 Codemode is a single-tool MCP gateway built on
 [Clay](https://github.com/orkestrate-dot-space/clay) v0.0.2, the
 substrate underneath it. Clay's job is narrow: it loads JavaScript
-modules into capability-checked isolates, lets named **overlays** (small
+modules into capability-checked isolates, lets named **plugins** (small
 JSON-manifest-plus-JavaScript packages, explained below) reshape those
 modules at runtime, and refuses every change until it passes admission
 (schema, capability, budget, and declared-test checks). Clay knows
@@ -23,7 +23,7 @@ users point it at their own stdio MCP servers with
 Pass `--demo` anywhere on the command line (e.g.
 `codemode --demo search math`) to also register the six built-in demo
 tools (`math_add`, `kv_get`, …) — handy for trying codemode and for
-running the five starter-overlay walkthroughs in this README.
+running the five starter-plugin walkthroughs in this README.
 
 Codemode itself answers one question: *how does an agent safely use a
 set of host tools from inside a short JavaScript script?* The agent
@@ -33,14 +33,14 @@ discovers tools with `search`, then writes a script that calls them with
 with no filesystem, network, environment, `eval`, or timers. Every tool
 call routes back through one checked path (the `policy` slot and the
 `call` effect below), so no script can reach a host tool any other way,
-and overlays can reshape discovery, execution, policy, and result
+and plugins can reshape discovery, execution, policy, and result
 shaping only through Clay admission.
 
 This README is written for two readers:
 
 1. **Operators/developers** who want to run Codemode from the CLI or
    over MCP and see exactly what happens (first half).
-2. **Overlay authors and agents** who want to write or stack new
+2. **Plugin authors and agents** who want to write or stack new
    behavior without changing any Rust (second half).
 
 One running example is used throughout: searching for `math_add`, then
@@ -75,12 +75,15 @@ prints the command list.
 |---|---|
 | `search <query>` | Search tool name/description by substring (empty query = all tools). Prints `{tools: [...]}` JSON. |
 | `execute <code> [--lang js]` | Run JavaScript in the sandbox. Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
-| `submit <dir>` | Admit an overlay directory (details in the overlay half). Prints admitted/rejected plus every check; exits non-zero on rejection. |
-| `activate <name>` | Activate a previously submitted overlay. |
-| `drop <name>` | Drop an active overlay; previous definitions return (effects already performed are not undone). |
-| `stack` | List active overlays in activation order (`(base only)` when empty). |
+| `index [--index <path>]` | List starter plugins from the index: name, slot, mode, capabilities badge (`none` / `catalog` / `call`), and description. `--index` reads a custom index file instead of the embedded one. |
+| `install <source> [--index <path>]` | Install a plugin from a local directory, a `github:owner/repo[/subpath][@ref]` source, or a short index name. Prints the requested capabilities and the four admission checks; activates only if admitted (non-zero exit on rejection). |
+| `new <dir> --slot <slot>` | Scaffold a plugin directory (`manifest.json` with the slot's exact schemas, a `<slot>.js` pass-through, and a passing `test/check.js`). Slot is one of `discover|execute|policy|shape`. |
+| `submit <dir>` | (advanced) Admit a plugin directory without activating it. Prints admitted/rejected plus every check; exits non-zero on rejection. |
+| `activate <name>` | (advanced) Activate a previously submitted plugin. |
+| `drop <name>` | Drop an active plugin; previous definitions return (effects already performed are not undone). |
+| `stack` | List active plugins in activation order (`(base only)` when empty). |
 | `import <path>` | Import downstream stdio MCP servers from a client config into `<state-dir>/servers.json` (see "Downstream stdio MCP servers" below). |
-| `inspect` | Print the runtime snapshot JSON: active overlays, every slot with its grants and layer chain, and admission history. |
+| `inspect` | Print the runtime snapshot JSON: active plugins, every slot with its grants and layer chain, and admission history. |
 | `mcp` | Run the stdio JSON-RPC MCP server (next-but-one section). |
 
 The ScriptResult envelope every `execute` returns has exactly these
@@ -103,9 +106,9 @@ who has run `import` sees only their own downstream tools — never
 | `kv_get {key}` | yes | Read from a demo in-memory key-value store. |
 | `kv_put {key, value}` | no | Store a value. |
 | `math_add {a, b}` | yes | Returns `{result: a + b}`. |
-| `flaky_ping {}` | yes | Fails with a *transient* error on its first call in a process, then succeeds — the demo target for retry overlays. |
-| `delete_item {key}` | no | Deletes a key (destructive — the demo target for read-only policy overlays). |
-| `echo_secret {text}` | yes | Echoes text verbatim — the demo target for secret-scrubbing overlays. |
+| `flaky_ping {}` | yes | Fails with a *transient* error on its first call in a process, then succeeds — the demo target for retry plugins. |
+| `delete_item {key}` | no | Deletes a key (destructive — the demo target for read-only policy plugins). |
+| `echo_secret {text}` | yes | Echoes text verbatim — the demo target for secret-scrubbing plugins. |
 
 The key-value store (and the `flaky_ping` counter) live in memory for
 one process: a single `execute` script sees its own writes, but separate
@@ -146,11 +149,11 @@ agent ─execute─▶ execute slot ─run_script▶ guest isolate (zero ambient
 guest result ─▶ shape slot ─▶ agent
 ```
 
-Two consequences worth internalizing before writing overlays:
+Two consequences worth internalizing before writing plugins:
 
 - **Visibility is not authority.** A slot only receives the effects in
-  its grant ceiling, and an overlay layer only receives the subset it
-  declared in its manifest. `shape` overlays therefore cannot gain
+  its grant ceiling, and a plugin layer only receives the subset it
+  declared in its manifest. `shape` plugins therefore cannot gain
   `call` at admission, no matter what their code tries.
 - **Guest failures are data, not crashes.** Unsupported languages,
   guest throws, load failures, and the 2-second guest wall-time limit
@@ -161,7 +164,7 @@ Two consequences worth internalizing before writing overlays:
 `mcp` serves newline-delimited JSON-RPC 2.0 on stdin/stdout (stdout is
 the protocol channel; nothing else is written there). It exposes two
 tools — `search(query)` and `execute(code, language?)` — which invoke
-the same `discover` and `execute` slots as the CLI, so overlays affect
+the same `discover` and `execute` slots as the CLI, so plugins affect
 MCP calls identically. Tool results carry both text `content` and the
 raw result as `structuredContent`; a ScriptResult with `ok: false` is
 reported with `isError: true`.
@@ -255,27 +258,80 @@ stdio servers only (v0.1).
 
 ```text
 <state-dir>/
-  stack.json                 active overlay names, in activation order
-  overlays/<name>.json       persisted submissions (name mirrored as a path)
+  stack.json                 active plugin names, in activation order
+  plugins/<name>.json       persisted submissions (name mirrored as a path)
   servers.json               imported downstream stdio servers (placeholders unexpanded)
   history.jsonl              submit/activate/drop events, including rejections
 ```
 
 **Every** CLI or MCP startup rebuilds the runtime from the fixed base
-and re-admits each persisted active overlay through the normal
+and re-admits each persisted active plugin through the normal
 `submit` + `activate` path before doing anything else. Nothing is
-trusted from disk: if someone tampers with a persisted overlay, the
+trusted from disk: if someone tampers with a persisted plugin, the
 next startup refuses to run and prints the failing admission check.
 There is deliberately no force flag — restore the file, remove the
-overlay (`drop` needs a working startup, so edit `stack.json`), or
+plugin (`drop` needs a working startup, so edit `stack.json`), or
 delete the state dir.
 
-## Writing overlays (for authors and agents)
+## Distribution: `index`, `install`, and `new`
 
-An **overlay** is a directory with a `manifest.json` and one `.js` file
+Plugins ship as directories (`manifest.json` + `.js` modules). The
+repo-root [`index.json`](index.json) — embedded in the binary, so it
+works offline — lists the five starter plugins with their name,
+version, slot, mode (`replaces`/`extends`), capabilities, description,
+and source (`plugins/<path>`):
+
+```sh
+$BIN index
+# discover/ts-compact  slot: discover  mode: replaces  capabilities: catalog  ...
+# policy/read-only     slot: policy    mode: extends   capabilities: call     ...
+# shape/truncate-8kb   slot: shape     mode: extends   capabilities: none     ...
+
+$BIN install policy/read-only     # by short index name
+$BIN install plugins/policy/read-only   # by local directory
+$BIN install github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.1
+```
+
+`install` resolves its source in order: a local directory (an existing
+path, or one starting with `.`/`/`), a
+`github:owner/repo[/subpath][@ref]` source (cloned with
+`git clone --depth 1 [--branch <ref>]` into a temp directory, which is
+removed afterwards), or a short name looked up in the index. With
+`--index <path>` the lookup uses that file and a relative `source`
+resolves relative to the index file's directory first. With the
+embedded index, a relative starter source is found under
+`plugins/<path>` in the current directory (or the build-time repo
+root); if no local copy exists it is fetched as
+`github:orkestrate-dot-space/codemode/<source>@v<running version>`.
+Either way, `install` then runs Clay admission (`submit`), prints the
+plugin's requested capabilities and the four admission checks
+(schema, capability, budget, tests), and activates the plugin **only
+if admitted** — a rejection exits non-zero and leaves the active stack
+unchanged. `submit`/`activate` remain available as the advanced,
+two-step form of the same gate.
+
+Scaffold a new plugin instead of hand-writing its manifest:
+
+```sh
+$BIN new my-policy --slot policy   # creates my-policy/{manifest.json,policy.js,test/check.js}
+$BIN install my-policy             # passes admission on the first try
+$BIN drop policy/my-policy
+```
+
+`new` pre-fills the manifest with the target slot's exact
+input/output schemas (from [`src/base.rs`](src/base.rs)), `extends:
+<slot>`, and that slot's own capabilities (`catalog` for `discover`,
+`run_script` for `execute`, `call` for `policy`, none for `shape`),
+plus a `<slot>.js` pass-through (`import prev from "clay:prev"`) and a
+declared test that passes under admission's mock effects. The plugin
+name defaults to `<slot>/<directory-name>` (override with `--name`).
+
+## Writing plugins (for authors and agents)
+
+A **plugin** is a directory with a `manifest.json` and one `.js` file
 per module (found recursively; the module id is the path relative to
 the directory without `.js` — `policy.js` → `policy`,
-`test/check.js` → `test/check`). Overlays compose in explicit activation
+`test/check.js` → `test/check`). Plugins compose in explicit activation
 order on top of the immutable base; dropping one restores the previous
 definitions (effects already performed stand). No Rust changes are ever
 needed: new behavior is new JavaScript, admitted like the starters.
@@ -301,15 +357,15 @@ budget, declared tests; the first failure rejects and names itself):
 - `input_schema` and `output_schema` must **exactly equal** the target
   slot's schemas (canonical JSON equality). Copy them from
   [`src/base.rs`](src/base.rs) — the schema functions there are the
-  contract. An overlay cannot change a slot's shape, only its behavior.
+  contract. A plugin cannot change a slot's shape, only its behavior.
 - Every `required_capabilities` entry must **exactly match** a grant of
   the target slot (`effect` + `constraint`; here constraints are always
   `null`). There are no wildcards. Asking `shape` for `call` is the
   canonical rejection.
 - `budget` (optional) must not exceed the slot ceiling (100).
-- The overlay must ship a module whose id is the target slot
+- The plugin must ship a module whose id is the target slot
   (`discover.js` above). Extra modules are helpers/tests.
-- `tests` lists declared-test module ids shipped in the overlay.
+- `tests` lists declared-test module ids shipped in the plugin.
 
 ### `replaces` vs `extends` (`clay:prev`)
 
@@ -337,7 +393,7 @@ anything.
 
 ### Declaring a brand-new sub-slot
 
-An overlay may add slots that were never in the base, via
+A plugin may add slots that were never in the base, via
 `declares_slots`, and must ship an initial module for each declared id.
 The entry attenuates from an optional parent:
 
@@ -356,19 +412,19 @@ With `parent_slot: null`, `grants` must be empty (∅) — a granted
 sub-slot must instead name an existing parent slot (base or previously
 declared) and request an exact subset of the parent's grants within the
 parent's budget ceiling; anything else is capability escalation and is
-rejected. Later overlays may `replaces`/`extends` a declared slot like
+rejected. Later plugins may `replaces`/`extends` a declared slot like
 any base slot, `Runtime::invoke` can serve it directly, and dropping the
-declaring overlay removes it (blocked while a dependent overlay is
+declaring plugin removes it (blocked while a dependent plugin is
 active — drop the dependent first).
 
 ### Declared tests
 
-Each `tests` entry names a module the overlay ships. At `submit`,
-Clay composes a throwaway stack (base + active overlays + this one),
+Each `tests` entry names a module the plugin ships. At `submit`,
+Clay composes a throwaway stack (base + active plugins + this one),
 loads it, and invokes each test with `null` input and **mock effects**
 (real handlers stubbed to return `null`, so no host tool runs during
 admission). A test that throws/errors or returns `false` rejects the
-overlay. Tests import the slot module by guest id to exercise the real
+plugin. Tests import the slot module by guest id to exercise the real
 head layer — e.g. `import policy from "policy"` — and pass fake effect
 objects where the module calls `effects.*` directly (see
 `discover/ts-compact/test/check.js`). Test functions may be `async`.
@@ -377,21 +433,21 @@ objects where the module calls `effects.*` directly (see
 
 ```sh
 BIN="./target/debug/codemode --demo"
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke stack      # discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke inspect    # slots, grants, layer chains
 $BIN --state-dir /tmp/clay-codemode-smoke drop discover/ts-compact
 ```
 
-`submit` only admits (and persists an admitted overlay); activation is
+`submit` only admits (and persists an admitted plugin); activation is
 a separate transactional hot-swap — a failed load leaves the previous
 generation serving. `activate` re-admits in its own process first, and
 re-submitting an active name is refused (drop it first).
 
-## The five starter overlays
+## The five starter plugins
 
-All five live under [`overlays/`](overlays/) and are exercised end to
+All five live under [`plugins/`](plugins/) and are exercised end to
 end by `tests/closed_loop.rs`. Activation order below is the order
 their stack effects compose in. Snippets reuse
 `BIN="./target/debug/codemode --demo"` from the Lifecycle section
@@ -406,7 +462,7 @@ to `{tools: [descriptor]}`, so the signature lives in each descriptor's
 marker:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke search math
 # description: "tools.call(\"math_add\", args: { a: number; b: number }): Promise<unknown>; // Add two numbers: {a, b} -> {result} (read-only)"
@@ -424,12 +480,12 @@ Tools matching `delete_*`, `write_*`, `put_*`, or `kv_put` are rejected
 before they can reach the `call` effect, with a self-correcting error:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/policy/read-only
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/policy/read-only
 $BIN --state-dir /tmp/clay-codemode-smoke activate policy/read-only
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("delete_item", {key: "victim"});'
 # error contains: policy/read-only: tool 'delete_item' is mutating and blocked
 #   in read-only mode ... Use a read-only tool instead (kv_get, math_add,
-#   flaky_ping, echo_secret), or remove this overlay with: drop policy/read-only
+#   flaky_ping, echo_secret), or remove this plugin with: drop policy/read-only
 ```
 
 ### 3. `policy/retry-idempotent` — retry transient failures
@@ -443,7 +499,7 @@ from layers below are not transient-shaped and mutating tools are not
 idempotent, so neither is retried:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/policy/retry-idempotent
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/policy/retry-idempotent
 $BIN --state-dir /tmp/clay-codemode-smoke activate policy/retry-idempotent
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("flaky_ping", {});'
 # {"ok":true,...,"value":{"pong":true,"attempts":2}}   (first attempt failed, retry succeeded)
@@ -460,7 +516,7 @@ strings over 8192 characters are truncated with a
 `[truncated by shape/truncate-8kb: N chars -> 8192 chars]` marker:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/shape/truncate-8kb
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/shape/truncate-8kb
 $BIN --state-dir /tmp/clay-codemode-smoke activate shape/truncate-8kb
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("echo_secret", {text: "sk-abcdefghijklmnop"});'
 # {"ok":true,...,"value":{"text":"sk-[REDACTED]"}}
@@ -476,18 +532,18 @@ extended `execute` module calls `lint` via `clay:slot/lint` **before**
 up the guest isolate:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/lint/no-while-true
+$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/lint/no-while-true
 $BIN --state-dir /tmp/clay-codemode-smoke activate lint/no-while-true
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'while (true) {}'
 # {"error":"lint/no-while-true: infinite loop 'while (true)' is not allowed; ... (the script was not run)",
 #  "ok":false,"stats":{"duration_ms":0,"tool_calls":0},"value":null}
 ```
 
-Contrast the base behavior without this overlay: the same script runs
+Contrast the base behavior without this plugin: the same script runs
 for ~2s and returns a `wall-time limit (2s) exceeded` error with
 `duration_ms ≈ 2000`. `inspect` shows the `lint` slot (`grants: []`,
 `declared_by: "lint/no-while-true"`, one `declared` layer) only while
-this overlay is active; dropping it removes the slot.
+this plugin is active; dropping it removes the slot.
 
 ## Limitations (by design)
 
@@ -506,7 +562,7 @@ this overlay is active; dropping it removes the slot.
 ## Tests
 
 ```sh
-cargo test                                        # core + closed loop + downstream
+cargo test                                        # core + closed loop + downstream + distribution
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
@@ -519,10 +575,15 @@ their imported stdio server's tools.
 `tests/closed_loop.rs` drives the compiled binary through separate OS
 processes: base search/execute (flaky failure, allowed delete,
 wall-time spin) → activate each starter in order and assert its new
-behavior → negative admission (a `shape` overlay demanding `call`, a
+behavior → negative admission (a `shape` plugin demanding `call`, a
 declared sub-slot with escalated grants under `parent_slot: null`;
 rejected, stack unchanged, recorded in `history.jsonl` and in a live
 runtime's `inspect()` admissions) → drop all five and verify base
 behavior, including the removed `lint` slot, returns. `tests/core.rs`
 covers the in-process runtime, MCP round-trip, and ambient-authority
-denial inside guest scripts.
+denial inside guest scripts. `tests/dist.rs` covers distribution:
+`index` listing all five starters, `new` + `install` + `drop` for a
+scaffolded plugin (every slot), rejection of a `shape` plugin demanding
+`call`, installing a starter by index name, and installing from a local
+`git` repository over the `github:` clone path (via a `file://` mirror,
+no network).

@@ -3,7 +3,7 @@
 // Mutating tools (delete_*, write_*, put_*, and kv_put) are
 // rejected before they can reach the `call` effect. The error is
 // self-correcting: it names the blocked tool, the read-only
-// alternatives, and the exact command that removes this overlay.
+// alternatives, and the exact command that removes this plugin.
 // Allowed calls forward through `clay:prev`, which runs the
 // previous policy layer under that layer's own grants.
 //
@@ -37,7 +37,7 @@ export default async function main(input, effects) {
       "policy/read-only: tool '" + input.tool + "' is mutating and blocked " +
       "in read-only mode (delete_*, write_*, put_*, kv_put are forbidden). " +
       "Use a read-only tool instead (kv_get, math_add, flaky_ping, echo_secret), " +
-      "or remove this overlay with: drop policy/read-only"
+      "or remove this plugin with: drop policy/read-only"
     );
   }
   return await prev(input);

@@ -336,11 +336,7 @@ fn closed_loop_all_five_starter_overlays() {
 
     // 2. discover/ts-compact: search now renders .d.ts signatures
     //    (embedded in `description`; the output schema is pinned).
-    submit_and_activate(
-        &state,
-        "overlays/discover/ts-compact",
-        "discover/ts-compact",
-    );
+    submit_and_activate(&state, "plugins/discover/ts-compact", "discover/ts-compact");
     let compact = search(&state, "math");
     let description = compact["tools"][0]["description"].as_str().unwrap();
     assert!(
@@ -356,10 +352,10 @@ fn closed_loop_all_five_starter_overlays() {
     assert_eq!(compact["tools"][0]["read_only"], json!(true));
 
     // 3. policy stacking: read-only activates first, retry on top.
-    submit_and_activate(&state, "overlays/policy/read-only", "policy/read-only");
+    submit_and_activate(&state, "plugins/policy/read-only", "policy/read-only");
     submit_and_activate(
         &state,
-        "overlays/policy/retry-idempotent",
+        "plugins/policy/retry-idempotent",
         "policy/retry-idempotent",
     );
     let stack = stack_text(&state);
@@ -416,7 +412,7 @@ fn closed_loop_all_five_starter_overlays() {
     assert_eq!(allowed["value"]["result"], json!(42));
 
     // 4. shape/truncate-8kb: secrets scrubbed, huge strings cut.
-    submit_and_activate(&state, "overlays/shape/truncate-8kb", "shape/truncate-8kb");
+    submit_and_activate(&state, "plugins/shape/truncate-8kb", "shape/truncate-8kb");
     let shaped = execute(
         &state,
         r#"console.log("x".repeat(9000));
@@ -450,7 +446,7 @@ fn closed_loop_all_five_starter_overlays() {
     // 5. lint/no-while-true: the declared `lint` sub-slot rejects
     //    the script BEFORE run_script (zeroed stats, lint error —
     //    contrast the base wall-time envelope from step 1).
-    submit_and_activate(&state, "overlays/lint/no-while-true", "lint/no-while-true");
+    submit_and_activate(&state, "plugins/lint/no-while-true", "lint/no-while-true");
     for code in ["while (true) {}", "while(true){}"] {
         let linted = execute(&state, code);
         assert_eq!(linted["ok"], json!(false), "linted {code}: {linted}");
@@ -550,7 +546,7 @@ fn closed_loop_all_five_starter_overlays() {
             serde_json::from_str::<Value>(line).is_ok_and(|record| {
                 record["event"] == json!("submit")
                     && record["outcome"] == json!("rejected")
-                    && record["overlay"] == json!(name)
+                    && record["plugin"] == json!(name)
             })
         });
         assert!(

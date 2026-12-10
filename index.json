@@ -1,0 +1,47 @@
+[
+  {
+    "name": "discover/ts-compact",
+    "version": "0.1.0",
+    "slot": "discover",
+    "mode": "replaces",
+    "capabilities": ["catalog"],
+    "description": "Render search results as compact TypeScript signatures instead of verbose tool descriptors.",
+    "source": "plugins/discover/ts-compact"
+  },
+  {
+    "name": "policy/read-only",
+    "version": "0.1.0",
+    "slot": "policy",
+    "mode": "extends",
+    "capabilities": ["call"],
+    "description": "Block mutating tools (delete_*, write_*, put_*, kv_put) before they reach the call effect.",
+    "source": "plugins/policy/read-only"
+  },
+  {
+    "name": "policy/retry-idempotent",
+    "version": "0.1.0",
+    "slot": "policy",
+    "mode": "extends",
+    "capabilities": ["call"],
+    "description": "Retry transient failures of idempotent tools through the previous policy layer.",
+    "source": "plugins/policy/retry-idempotent"
+  },
+  {
+    "name": "shape/truncate-8kb",
+    "version": "0.1.0",
+    "slot": "shape",
+    "mode": "extends",
+    "capabilities": [],
+    "description": "Scrub secret-like tokens and truncate strings over 8KB in shaped results.",
+    "source": "plugins/shape/truncate-8kb"
+  },
+  {
+    "name": "lint/no-while-true",
+    "version": "0.1.0",
+    "slot": "execute",
+    "mode": "extends",
+    "capabilities": [],
+    "description": "Declare a lint slot that rejects while (true) scripts before they run.",
+    "source": "plugins/lint/no-while-true"
+  }
+]
