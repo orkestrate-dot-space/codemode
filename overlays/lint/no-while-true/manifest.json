@@ -1,0 +1,61 @@
+{
+  "name": "lint/no-while-true",
+  "version": "0.1.0",
+  "extends": "execute",
+  "required_capabilities": [],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "code": {"type": "string"},
+      "language": {"type": "string"}
+    },
+    "required": ["code"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "ok": {"type": "boolean"},
+      "value": {},
+      "logs": {"type": "array", "items": {"type": "string"}},
+      "error": {"type": ["string", "null"]},
+      "stats": {
+        "type": "object",
+        "properties": {
+          "duration_ms": {"type": "integer"},
+          "tool_calls": {"type": "integer"}
+        },
+        "required": ["duration_ms", "tool_calls"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["ok", "value", "logs", "error", "stats"],
+    "additionalProperties": false
+  },
+  "declares_slots": [
+    {
+      "id": "lint",
+      "parent_slot": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "code": {"type": "string"}
+        },
+        "required": ["code"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "allowed": {"type": "boolean"},
+          "reason": {"type": ["string", "null"]}
+        },
+        "required": ["allowed", "reason"],
+        "additionalProperties": false
+      },
+      "grants": {"capabilities": [], "grants": []},
+      "budget": 100
+    }
+  ],
+  "tests": ["test/check"]
+}

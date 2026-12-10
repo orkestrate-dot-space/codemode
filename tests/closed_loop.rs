@@ -1,0 +1,682 @@
+//! Binary-driven closed-loop test for the five codemode starter
+//! overlays: drives the compiled `codemode` CLI through
+//! separate OS processes with a temp `--state-dir`, so persistence
+//! across processes and zero-trusted re-admission on every startup
+//! are exercised for real.
+//!
+//! Steps: base behavior (search, flaky failure, `delete_item`
+//! allowed, `while (true)` hits the guest wall-time limit) →
+//! `discover/ts-compact` → stacked `policy/read-only` +
+//! `policy/retry-idempotent` → `shape/truncate-8kb` →
+//! `lint/no-while-true` (declared `lint` sub-slot) → negative
+//! admission attempts (escalated grants) → drop everything and
+//! verify base behavior returns.
+//!
+//! Step 6c (rejected submissions in `inspect` admissions) has two
+//! halves, because each CLI process rebuilds its runtime from the
+//! persisted *active* stack only: the CLI persists rejected submits
+//! in `<state-dir>/history.jsonl` (asserted in the binary flow),
+//! and a second test below submits the same rejected overlays to a
+//! live runtime and asserts they appear in `Runtime::inspect()`
+//! admissions — the same snapshot the `inspect` command prints.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clay_core::{AdmissionOutcome, CheckKind};
+use codemode::{effects, state};
+use serde_json::{json, Value};
+
+// -- Harness -------------------------------------------------------------------
+
+struct Outcome {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Outcome {
+    fn combined(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+}
+
+/// Unique temp directory under the OS temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "clay-codemode-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cli(state_dir: &Path, args: &[&str]) -> Outcome {
+    let output = Command::new(env!("CARGO_BIN_EXE_codemode"))
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--demo")
+        .args(args)
+        .output()
+        .unwrap();
+    Outcome {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn parse_stdout(out: &Outcome, what: &str) -> Value {
+    assert!(out.success, "{what} failed: {}", out.combined());
+    serde_json::from_str(out.stdout.trim())
+        .unwrap_or_else(|error| panic!("{what} output is not JSON ({error}): {}", out.stdout))
+}
+
+fn search(state_dir: &Path, query: &str) -> Value {
+    let out = run_cli(state_dir, &["search", query]);
+    parse_stdout(&out, "search")
+}
+
+fn execute(state_dir: &Path, code: &str) -> Value {
+    let out = run_cli(state_dir, &["execute", code]);
+    parse_stdout(&out, "execute")
+}
+
+fn inspect(state_dir: &Path) -> Value {
+    let out = run_cli(state_dir, &["inspect"]);
+    parse_stdout(&out, "inspect")
+}
+
+fn stack_text(state_dir: &Path) -> String {
+    let out = run_cli(state_dir, &["stack"]);
+    assert!(out.success, "stack failed: {}", out.combined());
+    out.stdout
+}
+
+fn shipped(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
+}
+
+fn submit_and_activate(state_dir: &Path, relative_dir: &str, name: &str) {
+    let dir = shipped(relative_dir);
+    let submitted = run_cli(state_dir, &["submit", dir.to_str().unwrap()]);
+    assert!(
+        submitted.success,
+        "submit {name} failed: {}",
+        submitted.combined()
+    );
+    assert!(
+        submitted.stdout.contains("admitted"),
+        "submit {name} output: {}",
+        submitted.stdout
+    );
+    let activated = run_cli(state_dir, &["activate", name]);
+    assert!(
+        activated.success,
+        "activate {name} failed: {}",
+        activated.combined()
+    );
+}
+
+fn drop_overlay(state_dir: &Path, name: &str) {
+    let dropped = run_cli(state_dir, &["drop", name]);
+    assert!(
+        dropped.success,
+        "drop {name} failed: {}",
+        dropped.combined()
+    );
+}
+
+fn error_text(result: &Value) -> &str {
+    result["error"].as_str().expect("error is a string")
+}
+
+// -- Ad-hoc negative overlays ----------------------------------------------------
+
+/// The `ScriptResult` envelope schema (mirrors `src/base.rs`).
+fn script_result_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "value": {},
+            "logs": {"type": "array", "items": {"type": "string"}},
+            "error": {"type": ["string", "null"]},
+            "stats": {
+                "type": "object",
+                "properties": {
+                    "duration_ms": {"type": "integer"},
+                    "tool_calls": {"type": "integer"}
+                },
+                "required": ["duration_ms", "tool_calls"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["ok", "value", "logs", "error", "stats"],
+        "additionalProperties": false
+    })
+}
+
+fn execute_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "code": {"type": "string"},
+            "language": {"type": "string"}
+        },
+        "required": ["code"],
+        "additionalProperties": false
+    })
+}
+
+fn write_overlay(dir: &Path, manifest: &Value, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(manifest).unwrap(),
+    )
+    .unwrap();
+    for (file, source) in files {
+        fs::write(dir.join(file), source).unwrap();
+    }
+}
+
+/// (a) A `shape` overlay requesting the `call` effect: `shape` is
+/// granted nothing, so admission must reject it at the capability
+/// check. (b) An `execute` overlay declaring a new `audit2`
+/// sub-slot with a `call` grant but `parent_slot: null`:
+/// escalation (a granted sub-slot must attenuate from a parent).
+/// Returns the two overlay directories.
+fn write_negative_overlays(root: &Path) -> (PathBuf, PathBuf) {
+    let shape_dir = root.join("shape-needs-call");
+    let shape_manifest = json!({
+        "name": "shape/needs-call",
+        "version": "0.1.0",
+        "replaces": "shape",
+        "required_capabilities": [{"effect": "call", "constraint": null}],
+        "input_schema": script_result_schema(),
+        "output_schema": script_result_schema(),
+        "tests": []
+    });
+    write_overlay(
+        &shape_dir,
+        &shape_manifest,
+        &[(
+            "shape.js",
+            "export default function main(input, effects) { return input; }\n",
+        )],
+    );
+
+    let escalated_dir = root.join("escalated-lint");
+    let escalated_manifest = json!({
+        "name": "lint/escalated-grants",
+        "version": "0.1.0",
+        "extends": "execute",
+        "required_capabilities": [],
+        "input_schema": execute_input_schema(),
+        "output_schema": script_result_schema(),
+        "declares_slots": [{
+            "id": "audit2",
+            "parent_slot": null,
+            "input_schema": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+                "additionalProperties": false
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "allowed": {"type": "boolean"},
+                    "reason": {"type": ["string", "null"]}
+                },
+                "required": ["allowed", "reason"],
+                "additionalProperties": false
+            },
+            "grants": {
+                "capabilities": [],
+                "grants": [{"effect": "call", "constraint": null}]
+            },
+            "budget": 10
+        }],
+        "tests": []
+    });
+    write_overlay(
+        &escalated_dir,
+        &escalated_manifest,
+        &[
+            (
+                "execute.js",
+                "import prev from \"clay:prev\";\n\
+                 export default async function main(input, effects) {\n\
+                   return await prev(input);\n\
+                 }\n",
+            ),
+            (
+                "audit2.js",
+                "export default function audit2(input, effects) {\n\
+                   return { allowed: true, reason: null };\n\
+                 }\n",
+            ),
+        ],
+    );
+
+    (shape_dir, escalated_dir)
+}
+
+// -- Binary-driven closed loop ---------------------------------------------------
+
+#[test]
+fn closed_loop_all_five_starter_overlays() {
+    let scratch = TempDir::new("closed-loop");
+    let state = scratch.path().join("state");
+
+    // 1. Base behavior. Each CLI invocation is a fresh process (and
+    //    fresh demo registry), so counters/stores reset per call;
+    //    multi-call scripts stay within one process.
+    let base_search = search(&state, "math");
+    assert_eq!(base_search["tools"][0]["name"], json!("math_add"));
+    assert!(
+        base_search["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Add two numbers"),
+        "base description: {base_search}"
+    );
+    assert_eq!(stack_text(&state).trim(), "(base only)");
+
+    // flaky_ping fails transiently on its first attempt in-process.
+    let flaky = execute(&state, r#"return await tools.call("flaky_ping", {});"#);
+    assert_eq!(flaky["ok"], json!(false), "base flaky: {flaky}");
+    assert!(
+        error_text(&flaky).contains("transient"),
+        "base flaky error: {flaky}"
+    );
+
+    // delete_item is allowed by the base policy.
+    let deleted = execute(
+        &state,
+        r#"await tools.call("kv_put", {key: "victim", value: 1});
+           return await tools.call("delete_item", {key: "victim"});"#,
+    );
+    assert_eq!(deleted["ok"], json!(true), "base delete: {deleted}");
+    assert_eq!(deleted["value"]["deleted"], json!(true));
+
+    // while (true) runs until the guest wall-time limit (~2s).
+    let spun = execute(&state, "while (true) {}");
+    assert_eq!(spun["ok"], json!(false), "base spin: {spun}");
+    assert!(
+        error_text(&spun).contains("wall-time"),
+        "base spin error: {spun}"
+    );
+    assert!(
+        spun["stats"]["duration_ms"].as_u64().unwrap_or(0) >= 1000,
+        "base spin duration proves the guest ran: {spun}"
+    );
+
+    // 2. discover/ts-compact: search now renders .d.ts signatures
+    //    (embedded in `description`; the output schema is pinned).
+    submit_and_activate(
+        &state,
+        "overlays/discover/ts-compact",
+        "discover/ts-compact",
+    );
+    let compact = search(&state, "math");
+    let description = compact["tools"][0]["description"].as_str().unwrap();
+    assert!(
+        description
+            .starts_with("declare function math_add(args: { a: number; b: number }): unknown;"),
+        "ts-compact signature: {description}"
+    );
+    assert!(
+        description.contains("Add two numbers"),
+        "signature: {description}"
+    );
+    assert_eq!(compact["tools"][0]["read_only"], json!(true));
+
+    // 3. policy stacking: read-only activates first, retry on top.
+    submit_and_activate(&state, "overlays/policy/read-only", "policy/read-only");
+    submit_and_activate(
+        &state,
+        "overlays/policy/retry-idempotent",
+        "policy/retry-idempotent",
+    );
+    let stack = stack_text(&state);
+    assert!(
+        stack.lines().any(|line| line == "policy/read-only")
+            && stack.lines().any(|line| line == "policy/retry-idempotent"),
+        "policy stack: {stack}"
+    );
+
+    let blocked_delete = execute(
+        &state,
+        r#"return await tools.call("delete_item", {key: "victim"});"#,
+    );
+    assert_eq!(
+        blocked_delete["ok"],
+        json!(false),
+        "blocked: {blocked_delete}"
+    );
+    let block_error = error_text(&blocked_delete);
+    assert!(
+        block_error.contains("policy/read-only")
+            && block_error.contains("delete_item")
+            && block_error.contains("blocked"),
+        "read-only error is self-correcting: {block_error}"
+    );
+
+    let blocked_put = execute(
+        &state,
+        r#"return await tools.call("kv_put", {key: "k", value: 1});"#,
+    );
+    assert_eq!(
+        blocked_put["ok"],
+        json!(false),
+        "blocked put: {blocked_put}"
+    );
+    assert!(
+        error_text(&blocked_put).contains("kv_put"),
+        "kv_put block: {blocked_put}"
+    );
+
+    // flaky_ping now succeeds transparently via the retry layer
+    // (first attempt fails transiently, the retry succeeds).
+    let retried = execute(&state, r#"return await tools.call("flaky_ping", {});"#);
+    assert_eq!(retried["ok"], json!(true), "retried flaky: {retried}");
+    assert_eq!(retried["value"]["pong"], json!(true));
+    assert_eq!(retried["value"]["attempts"], json!(2));
+
+    // Read-only tools still flow through both policy layers.
+    let allowed = execute(
+        &state,
+        r#"return await tools.call("math_add", {a: 40, b: 2});"#,
+    );
+    assert_eq!(allowed["ok"], json!(true), "allowed call: {allowed}");
+    assert_eq!(allowed["value"]["result"], json!(42));
+
+    // 4. shape/truncate-8kb: secrets scrubbed, huge strings cut.
+    submit_and_activate(&state, "overlays/shape/truncate-8kb", "shape/truncate-8kb");
+    let shaped = execute(
+        &state,
+        r#"console.log("x".repeat(9000));
+           return await tools.call("echo_secret", {text: "sk-abcdefghijklmnop Bearer abcdefghij.klm gho_abcdefghijklmnop"});"#,
+    );
+    assert_eq!(shaped["ok"], json!(true), "shaped: {shaped}");
+    assert_eq!(
+        shaped["value"]["text"],
+        json!("sk-[REDACTED] Bearer [REDACTED] gho_[REDACTED]"),
+        "secrets scrubbed: {shaped}"
+    );
+    let long_log = shaped["logs"][0].as_str().unwrap();
+    assert!(long_log.len() < 9000, "log truncated to {}", long_log.len());
+    assert!(
+        long_log.contains("[truncated by shape/truncate-8kb"),
+        "truncation marker: {}",
+        &long_log[long_log.len().saturating_sub(80)..]
+    );
+    assert!(long_log.starts_with("xxxx"), "log prefix kept");
+
+    let huge_value = execute(&state, r#"return "y".repeat(9000);"#);
+    assert_eq!(huge_value["ok"], json!(true), "huge value: {huge_value}");
+    let value_text = huge_value["value"].as_str().unwrap();
+    assert!(
+        value_text.len() < 9000,
+        "value truncated to {}",
+        value_text.len()
+    );
+    assert!(value_text.contains("[truncated by shape/truncate-8kb"));
+
+    // 5. lint/no-while-true: the declared `lint` sub-slot rejects
+    //    the script BEFORE run_script (zeroed stats, lint error —
+    //    contrast the base wall-time envelope from step 1).
+    submit_and_activate(&state, "overlays/lint/no-while-true", "lint/no-while-true");
+    for code in ["while (true) {}", "while(true){}"] {
+        let linted = execute(&state, code);
+        assert_eq!(linted["ok"], json!(false), "linted {code}: {linted}");
+        let lint_error = error_text(&linted);
+        assert!(
+            lint_error.contains("lint/no-while-true")
+                && lint_error.contains("while (true)")
+                && lint_error.contains("not run"),
+            "lint error for {code}: {lint_error}"
+        );
+        assert_eq!(linted["stats"]["duration_ms"], json!(0), "linted: {linted}");
+        assert_eq!(linted["stats"]["tool_calls"], json!(0), "linted: {linted}");
+        assert_eq!(linted["value"], Value::Null);
+    }
+
+    // Normal scripts still run (through prev -> run_script -> shape).
+    let normal = execute(
+        &state,
+        r#"return await tools.call("math_add", {a: 1, b: 2});"#,
+    );
+    assert_eq!(normal["ok"], json!(true), "normal after lint: {normal}");
+    assert_eq!(normal["value"]["result"], json!(3));
+
+    // inspect shows the declared lint sub-slot with empty grants.
+    let snapshot = inspect(&state);
+    let active_names: Vec<&str> = snapshot["active_overlays"]
+        .as_array()
+        .expect("active_overlays array")
+        .iter()
+        .map(|overlay| overlay["name"].as_str().expect("overlay name"))
+        .collect();
+    assert_eq!(
+        active_names,
+        [
+            "discover/ts-compact",
+            "policy/read-only",
+            "policy/retry-idempotent",
+            "shape/truncate-8kb",
+            "lint/no-while-true",
+        ],
+        "activation order: {snapshot}"
+    );
+    let lint_slot = &snapshot["slots"]["lint"];
+    assert!(
+        lint_slot.is_object(),
+        "lint slot present in inspect: {snapshot}"
+    );
+    assert_eq!(lint_slot["declared_by"], json!("lint/no-while-true"));
+    assert_eq!(lint_slot["grants"], json!([]), "lint grants: {lint_slot}");
+    assert_eq!(
+        lint_slot["effective_grants"],
+        json!([]),
+        "lint effective grants: {lint_slot}"
+    );
+    assert_eq!(lint_slot["budget_ceiling"], json!(100));
+    assert_eq!(lint_slot["layers"][0]["kind"], json!("declared"));
+
+    // 6. Negative admission (binary half): escalated overlays are
+    //    rejected with the capability reason; stack unchanged; the
+    //    CLI records both rejected submits in history.jsonl. The
+    //    inspect-admissions half is the live-runtime test below.
+    let before = stack_text(&state);
+    let adhoc = scratch.path().join("adhoc");
+    let (shape_negative, escalated_negative) = write_negative_overlays(&adhoc);
+
+    let shape_rejected = run_cli(&state, &["submit", shape_negative.to_str().unwrap()]);
+    assert!(!shape_rejected.success, "shape/needs-call admitted");
+    let combined = shape_rejected.combined();
+    assert!(combined.contains("capability"), "reason: {combined}");
+    assert!(
+        combined.contains("requires effect 'call'") && combined.contains("not granted"),
+        "reason: {combined}"
+    );
+
+    let escalated_rejected = run_cli(&state, &["submit", escalated_negative.to_str().unwrap()]);
+    assert!(!escalated_rejected.success, "escalated sub-slot admitted");
+    let combined = escalated_rejected.combined();
+    assert!(combined.contains("capability"), "reason: {combined}");
+    assert!(
+        combined.contains("parent_slot is None") && combined.contains("audit2"),
+        "reason: {combined}"
+    );
+    assert!(
+        combined.contains("\"call\""),
+        "escalation names the effect: {combined}"
+    );
+    assert_eq!(stack_text(&state), before, "stack changed after rejections");
+    assert_eq!(
+        inspect(&state)["slots"]["lint"]["declared_by"],
+        json!("lint/no-while-true"),
+        "serving stack survived rejected submits"
+    );
+
+    let history = fs::read_to_string(state.join("history.jsonl")).expect("history.jsonl");
+    for name in ["shape/needs-call", "lint/escalated-grants"] {
+        let recorded = history.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|record| {
+                record["event"] == json!("submit")
+                    && record["outcome"] == json!("rejected")
+                    && record["overlay"] == json!(name)
+            })
+        });
+        assert!(
+            recorded,
+            "history.jsonl records rejected {name}:\n{history}"
+        );
+    }
+
+    // 7. Drop everything (declarer last among its dependents is
+    //    moot here: only the declarer uses `lint`); base returns.
+    for name in [
+        "lint/no-while-true",
+        "shape/truncate-8kb",
+        "policy/retry-idempotent",
+        "policy/read-only",
+        "discover/ts-compact",
+    ] {
+        drop_overlay(&state, name);
+    }
+    assert_eq!(stack_text(&state).trim(), "(base only)");
+    assert_eq!(
+        inspect(&state)["slots"]["lint"],
+        Value::Null,
+        "lint slot removed with its declarer"
+    );
+
+    let restored_search = search(&state, "math");
+    assert!(
+        restored_search["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Add two numbers"),
+        "base discover again: {restored_search}"
+    );
+
+    let restored_flaky = execute(&state, r#"return await tools.call("flaky_ping", {});"#);
+    assert_eq!(
+        restored_flaky["ok"],
+        json!(false),
+        "base flaky again: {restored_flaky}"
+    );
+    assert!(error_text(&restored_flaky).contains("transient"));
+
+    let restored_delete = execute(
+        &state,
+        r#"await tools.call("kv_put", {key: "victim", value: 1});
+           return await tools.call("delete_item", {key: "victim"});"#,
+    );
+    assert_eq!(
+        restored_delete["ok"],
+        json!(true),
+        "base delete again: {restored_delete}"
+    );
+    assert_eq!(restored_delete["value"]["deleted"], json!(true));
+
+    // With lint dropped, while (true) spins to the wall-time limit
+    // again — the sub-slot only existed while its declarer lived.
+    let restored_spin = execute(&state, "while (true) {}");
+    assert_eq!(
+        restored_spin["ok"],
+        json!(false),
+        "base spin again: {restored_spin}"
+    );
+    assert!(
+        error_text(&restored_spin).contains("wall-time"),
+        "base spin again: {restored_spin}"
+    );
+}
+
+// -- Step 6c: rejected submissions in inspect() admissions -------------------------
+//
+// The CLI `inspect` command prints `Runtime::inspect_json()` for a
+// runtime rebuilt from the persisted active stack, so cross-process
+// rejected submits are only visible in history.jsonl (asserted
+// above). Within one live runtime, however, inspect() must record
+// rejected submits alongside admitted ones (tokens stripped) —
+// submit the same two negative overlays here and check.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_submissions_appear_in_inspect_admissions() {
+    let scratch = TempDir::new("inspect-admissions");
+    let adhoc = scratch.path().join("adhoc");
+    let (shape_negative, escalated_negative) = write_negative_overlays(&adhoc);
+
+    let runtime = state::build_in_memory_runtime(effects::builtin_registry())
+        .await
+        .expect("runtime builds");
+
+    for (dir, expected_in_reason) in [
+        (shape_negative.as_path(), "call"),
+        (escalated_negative.as_path(), "parent_slot is None"),
+    ] {
+        let overlay = state::load_overlay_dir(dir).expect("negative overlay loads");
+        let report = runtime.submit(overlay).await;
+        assert!(!report.is_admitted(), "negative overlay admitted: {dir:?}");
+        let capability = report
+            .check(CheckKind::Capability)
+            .expect("capability check ran");
+        let reason = capability.reason.as_deref().expect("failure reason");
+        assert!(
+            reason.contains(expected_in_reason),
+            "rejection reason {reason:?} should contain {expected_in_reason:?}"
+        );
+    }
+
+    let snapshot = runtime.inspect();
+    assert_eq!(
+        snapshot.admissions.len(),
+        2,
+        "admissions: {:?}",
+        snapshot.admissions
+    );
+    for (entry, name) in snapshot
+        .admissions
+        .iter()
+        .zip(["shape/needs-call", "lint/escalated-grants"])
+    {
+        assert_eq!(entry.overlay.manifest.name.as_str(), name);
+        assert_eq!(entry.outcome, AdmissionOutcome::Rejected);
+        assert!(entry.admitted.is_none(), "inspect must not leak tokens");
+        let capability = entry
+            .check(CheckKind::Capability)
+            .expect("capability check recorded");
+        assert!(
+            capability.reason.is_some(),
+            "rejected admission {name} carries its reason"
+        );
+    }
+    assert!(snapshot.active_overlays.is_empty(), "nothing activated");
+}

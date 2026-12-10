@@ -1,210 +1,527 @@
-<p align="center">
-  <a href="https://www.npmjs.com/package/@orkestrate/codemode"><img src="https://img.shields.io/npm/v/@orkestrate/codemode?color=000&label=npm" alt="npm version"></a>
-  <a href="https://github.com/orkestrate-dot-space/codemode/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/orkestrate-dot-space/codemode/ci.yml?color=000&label=ci" alt="CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-000" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/bun-%3E%3D1.4-000" alt="Bun >= 1.4">
-</p>
+# Codemode
 
-# @orkestrate/codemode
+Codemode is a single-tool MCP gateway built on
+[Clay](https://github.com/orkestrate-dot-space/clay) v0.0.2, the
+substrate underneath it. Clay's job is narrow: it loads JavaScript
+modules into capability-checked isolates, lets named **overlays** (small
+JSON-manifest-plus-JavaScript packages, explained below) reshape those
+modules at runtime, and refuses every change until it passes admission
+(schema, capability, budget, and declared-test checks). Clay knows
+nothing about tools, catalogs, or scripts — that domain logic lives
+here, in this crate.
 
-Wrap any set of MCP servers into one sandboxed `execute` tool for any agent harness — Claude Code, OpenCode, Codex, Antigravity, `fx`, or any CLI/MCP client.
-
-Instead of dumping dozens of tool schemas into every prompt and ping-ponging N JSON-RPC round-trips through chat, your agent writes small JS/TS scripts against `mcp.*` in a secret-free Bun Worker — cutting tool-definition token overhead by ~97% and collapsing multi-step workflows into one call.
-
-| Without codemode | With codemode |
-| --- | --- |
-| Every server's full tool schemas bloat every turn | One `execute` tool (~450 tokens vs ~19k+ across 16 servers) |
-| N sequential chat round-trips for query → filter → act | One script with AST pre-flight & read-only auto-parallelization |
-| Secrets/env exposed or duplicated per harness | Secret-free `psychoscript` Bun Worker; `{env:VAR}` expands host-side only |
-| Mid-workflow crash forces re-running side effects | Crash checkpoints replay completed calls in 0ms |
-| Re-configure MCP servers in every harness | `codemode import --from auto` once, hot-reload everywhere |
-
-## v0.2 — built on [@orkestrate/tenon](https://github.com/orkestrate-dot-space/tenon)
-
-Six standalone-ejectable slots, each a real editable `.ts` part with zero
-relative imports (host services resolve via `codemode.host`):
-
-- `codemode.engine` — `psychoscript` sandbox execution
-- `codemode.connector` — downstream MCP pool (`listTools` / `callTool`)
-- `codemode.policy` — host-side hook waterfall (deny > ask > allow) + redaction
-- `codemode.compiler` — AST pre-flight + read-only auto-parallelizer
-- `codemode.search` — token/substring catalog scorer for `execute` signatures
-- `codemode.artifacts` — shared binary/image handle store
-
-Mechanics, not metaphors:
-
-- **Live unix-socket daemon hot-swap + rollback** — `codemode swap <slot> --with <file> --yes` drains concurrent calls, verifies the contract, secret-scans the file, and rolls back on failure. `/swap` is unix-socket only; HTTP never mutates.
-- **Polyglot NDJSON stdio engines** — swap in an out-of-process engine over stdio; in-flight dispatches resolve cleanly across the swap.
-- **Real mid-`await` snapshots** — `psychoscript` `suspend()` / `toBytes()` / `resume()`: a suspended run saves its snapshot to its checkpoint, releases the worker cleanly, and resumes mid-`await` from a different worker with zero duplicate side effects.
+Install it standalone:
 
 ```sh
-codemode inspect                    # live slots: id, version, source, diagnostics
-codemode eject codemode.search      # standalone .ts override you can edit
-codemode swap codemode.search --with ./my-search.ts --yes
-codemode verify codemode.search    # contract + secret-literal scan
+cargo install --git https://github.com/orkestrate-dot-space/codemode
+# installs the `codemode` binary on your PATH
 ```
 
-## Quickstart
+By default `codemode` starts with an **empty tool registry**: real
+users point it at their own stdio MCP servers with
+`codemode import <client-config>` (below) and see only those tools.
+Pass `--demo` anywhere on the command line (e.g.
+`codemode --demo search math`) to also register the six built-in demo
+tools (`math_add`, `kv_get`, …) — handy for trying codemode and for
+running the five starter-overlay walkthroughs in this README.
 
-Requires **Bun >= 1.4**.
+Codemode itself answers one question: *how does an agent safely use a
+set of host tools from inside a short JavaScript script?* The agent
+discovers tools with `search`, then writes a script that calls them with
+`await tools.call(name, args)` — or, for imported downstream servers,
+`await mcp.<server>.<tool>(args)` (the same call through the same path). The script runs in a throwaway isolate
+with no filesystem, network, environment, `eval`, or timers. Every tool
+call routes back through one checked path (the `policy` slot and the
+`call` effect below), so no script can reach a host tool any other way,
+and overlays can reshape discovery, execution, policy, and result
+shaping only through Clay admission.
+
+This README is written for two readers:
+
+1. **Operators/developers** who want to run Codemode from the CLI or
+   over MCP and see exactly what happens (first half).
+2. **Overlay authors and agents** who want to write or stack new
+   behavior without changing any Rust (second half).
+
+One running example is used throughout: searching for `math_add`, then
+calling it from a script.
+
+## Build and run
+
+From the repository root:
 
 ```sh
-# Install globally (or run directly with bunx @orkestrate/codemode --help)
-bun add -g @orkestrate/codemode
+cargo build
 
-# Import existing MCP servers from Claude Code, OpenCode, Codex, Antigravity, or fx
-codemode import --from auto --write
+# Search the catalog (the `discover` slot). `--demo` registers the
+# built-in demo tools; without it only imported servers are visible:
+./target/debug/codemode --demo --state-dir /tmp/clay-codemode-smoke search math
+# {"tools":[{"description":"Add two numbers: {a, b} -> {result}", ...,"name":"math_add","read_only":true}]}
 
-# Or add servers manually
-codemode add gh https://mcp.example.com/mcp --header "Authorization: Bearer {env:TOKEN}"
-codemode add local -- bun ./my-server.mjs --env KEY=val
-
-# Verify token savings & print your harness config snippet
-codemode doctor --tokens
-codemode setup claude   # also: opencode, codex, antigravity, fx
+# Run a script (the `execute` slot). Scripts may use
+# `await tools.call(name, args)`, `console.log`, and `return <json>`:
+./target/debug/codemode --demo --state-dir /tmp/clay-codemode-smoke \
+  execute 'return await tools.call("math_add", {a: 2, b: 3});'
+# {"error":null,"logs":[],"ok":true,"stats":{"duration_ms":5,"tool_calls":1},"value":{"result":5}}
 ```
 
-Agent onboarding: `codemode skill` prints the bundled [SKILL.md](skills/codemode/SKILL.md).
+Equivalently, skip the build step with
+`cargo run -- --demo --state-dir /tmp/clay-codemode-smoke search math`.
+The `--state-dir <path>` flag (default `./.clay-codemode`) and the
+`--demo` flag may appear before or after the subcommand. `help`
+prints the command list.
 
-## Sandbox `mcp` API
+| Command | What it does |
+|---|---|
+| `search <query>` | Search tool name/description by substring (empty query = all tools). Prints `{tools: [...]}` JSON. |
+| `execute <code> [--lang js]` | Run JavaScript in the sandbox. Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
+| `submit <dir>` | Admit an overlay directory (details in the overlay half). Prints admitted/rejected plus every check; exits non-zero on rejection. |
+| `activate <name>` | Activate a previously submitted overlay. |
+| `drop <name>` | Drop an active overlay; previous definitions return (effects already performed are not undone). |
+| `stack` | List active overlays in activation order (`(base only)` when empty). |
+| `import <path>` | Import downstream stdio MCP servers from a client config into `<state-dir>/servers.json` (see "Downstream stdio MCP servers" below). |
+| `inspect` | Print the runtime snapshot JSON: active overlays, every slot with its grants and layer chain, and admission history. |
+| `mcp` | Run the stdio JSON-RPC MCP server (next-but-one section). |
 
-```js
-// Typed tool call (auto-unwrapped JSON; binary -> { $artifact } handle)
-const issue = await mcp.github.get_issue({ owner: "a", repo: "b", number: 1 });
+The ScriptResult envelope every `execute` returns has exactly these
+keys: `{ok, value, logs, error, stats: {duration_ms, tool_calls}}`.
+`value` is the script's returned JSON (or `null` on failure), `logs`
+collects `console.log/warn/error` lines, and `error` is a string or
+`null`.
 
-// Dynamic dispatch, raw MCP envelope, and runtime discovery
-const r = await mcp.call("github", "get_issue", { owner: "a", repo: "b" });
-const raw = await mcp.raw("github", "get_issue", { owner: "a", repo: "b" });
-const all = await mcp.list();                    // { server: [tools...] }
-const schema = await mcp.schema("github", "get_issue");
-await mcp.refresh("github");
+## The demo tools guests can call (`--demo`)
 
-// Attach binary for upstream ImageContent passthrough
-const h = await mcp.attach("<base64>", "image/png");
-return { img: h };
+These six tools are registered in the host process **only with
+`--demo`**; guest scripts reach them only via `tools.call(...)`. They
+exist to demonstrate each behavior above (search, failure, mutation,
+secrets). Without `--demo` the registry starts empty, so a real user
+who has run `import` sees only their own downstream tools — never
+`flaky_ping` or `echo_secret`:
+
+| Tool | Read-only? | What it does |
+|---|---|---|
+| `kv_get {key}` | yes | Read from a demo in-memory key-value store. |
+| `kv_put {key, value}` | no | Store a value. |
+| `math_add {a, b}` | yes | Returns `{result: a + b}`. |
+| `flaky_ping {}` | yes | Fails with a *transient* error on its first call in a process, then succeeds — the demo target for retry overlays. |
+| `delete_item {key}` | no | Deletes a key (destructive — the demo target for read-only policy overlays). |
+| `echo_secret {text}` | yes | Echoes text verbatim — the demo target for secret-scrubbing overlays. |
+
+The key-value store (and the `flaky_ping` counter) live in memory for
+one process: a single `execute` script sees its own writes, but separate
+CLI invocations each start empty. An MCP server process, by contrast,
+keeps its store for as long as it runs.
+
+## How a script runs: effects and slots
+
+Codemode has a **3-effect kernel** — the only code with real host
+authority. Every effect call passes Clay's capability, exact-match
+constraint, and budget checks before its handler runs:
+
+| Effect | Input → output | Granted to |
+|---|---|---|
+| `catalog` | `{query}` → matching tool descriptors | `discover` only |
+| `call` | `{tool, args}` → that tool's result | `policy` only |
+| `run_script` | `{language, code}` → ScriptResult envelope | `execute` only |
+
+Behavior above the kernel lives in four **slots** — named JavaScript
+modules with fixed input/output schemas and fixed grant ceilings;
+[`src/base.rs`](src/base.rs) is the authoritative contract:
+
+| Slot | Grants | Input → output | Job |
+|---|---|---|---|
+| `discover` | `catalog` | `{query}` → `{tools: [descriptor]}` | Query the catalog; return matching descriptors (`{name, description, input_schema, read_only}`). |
+| `execute` | `run_script` | `{code, language?}` → ScriptResult | Run the guest script, then pass the result through `shape` (below). Only `js`/`javascript` are supported. |
+| `policy` | `call` | `{tool, args?}` → any JSON | Forward one tool call to the `call` effect. **This is the sole path from any guest script to a registered tool** — reshape it and you reshape what scripts may do. No guest code can skip it. |
+| `shape` | *nothing* | ScriptResult → ScriptResult | Normalize/pass through the envelope. Because it holds no grants, `shape` code can never call a tool or run a script itself. |
+
+The full path for a script that calls a tool:
+
+```text
+agent ─execute─▶ execute slot ─run_script▶ guest isolate (zero ambient authority)
+                                                    │ tools.call(name, args)
+                                                    ▼
+                              parent Runtime.invoke("policy", {tool, args})
+                                                    │ policy slot ─call effect─▶ registered tool
+guest result ─▶ shape slot ─▶ agent
 ```
 
-```js
-// Parallel fan-out over readonly tools (consecutive awaits are also auto-parallelized)
-const [a, b] = await Promise.all([
-  mcp.pg.query({ sql: "select 1" }),
-  mcp.pg.query({ sql: "select 2" }),
-]);
-```
+Two consequences worth internalizing before writing overlays:
 
-```js
-// Crash recovery: failed runs return a checkpoint id; retry replays completed calls in 0ms
-// codemode exec --checkpoint <cp-id> '<same code>'
-await mcp.stripe.charge({ amount: 100 });
-throw new Error("boom");
-```
+- **Visibility is not authority.** A slot only receives the effects in
+  its grant ceiling, and an overlay layer only receives the subset it
+  declared in its manifest. `shape` overlays therefore cannot gain
+  `call` at admission, no matter what their code tries.
+- **Guest failures are data, not crashes.** Unsupported languages,
+  guest throws, load failures, and the 2-second guest wall-time limit
+  all come back as `{ok: false, error: "..."}` envelopes.
 
-## Connect your harness
+## MCP: the same two operations over stdio
 
-OpenCode (`~/.config/opencode/opencode.json` → `mcp`):
+`mcp` serves newline-delimited JSON-RPC 2.0 on stdin/stdout (stdout is
+the protocol channel; nothing else is written there). It exposes two
+tools — `search(query)` and `execute(code, language?)` — which invoke
+the same `discover` and `execute` slots as the CLI, so overlays affect
+MCP calls identically. Tool results carry both text `content` and the
+raw result as `structuredContent`; a ScriptResult with `ok: false` is
+reported with `isError: true`.
+
+Point your MCP client's stdio server configuration at the `codemode`
+binary — the installed one if you used `cargo install` above, or the
+built `./target/debug/codemode`. Claude Code and Cursor read the
+`mcpServers` spelling; OpenCode reads `mcp`:
 
 ```json
-{ "mcp": { "codemode": { "type": "local", "command": ["codemode", "mcp"], "enabled": true } } }
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "codemode",
+      "args": ["--state-dir", "/tmp/clay-codemode-smoke", "mcp"]
+    }
+  }
+}
 ```
 
-Claude Code (`.mcp.json`):
+That serves the real-user default (empty registry + whatever
+`import` merged into the state dir's `servers.json`). To try the
+built-in demo tools through your client instead, add `"--demo"` to
+`args` before `"mcp"`. For OpenCode's config (`opencode.json`), the
+equivalent is:
 
 ```json
-{ "mcpServers": { "codemode": { "command": "codemode", "args": ["mcp"] } } }
+{
+  "mcp": {
+    "codemode": {
+      "type": "local",
+      "command": ["codemode", "--state-dir", "/tmp/clay-codemode-smoke", "mcp"]
+    }
+  }
+}
 ```
 
-Codex (`~/.codex/config.toml`):
+Or smoke-test it by hand — three request lines in, responses out:
 
-```toml
-[mcp_servers.codemode]
-command = "codemode"
-args = ["mcp"]
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"execute","arguments":{"code":"return await tools.call(\"math_add\", {a: 2, b: 3});"}}}' \
+  | ./target/debug/codemode --demo --state-dir /tmp/clay-codemode-smoke mcp
 ```
 
-Antigravity / `fx` (HTTP — run `codemode serve` or `codemode mcp --http`; loopback `/mcp` requires the Bearer token from `~/.config/orkestrate/codemode-http-token`):
+## Downstream stdio MCP servers: `import` and `mcp.<server>.<tool>()`
+
+Codemode can also act as an MCP *client* for your other stdio
+servers, with no new crates (a lazy stdio JSON-RPC pool in
+[`src/downstream.rs`](src/downstream.rs)). This is the real-user
+path and needs no `--demo`: import your client's config once, and
+every later `search` / `execute` / `mcp` run in that state dir sees
+only the imported servers' tools:
+
+```sh
+# Reads mcpServers (Claude Code / Cursor) and mcp (OpenCode) configs:
+./target/debug/codemode --state-dir /tmp/clay-codemode-smoke import ~/.claude.json
+# Skips itself (`codemode`) and every non-stdio
+# (url/http/sse) entry with a stderr notice, e.g.
+#   skipping non-stdio server 'remote1' (stdio only in v0.1)
+# and merges the rest into <state-dir>/servers.json with ${VAR} /
+# {env:VAR} placeholders preserved unexpanded.
+```
+
+Then `search` lists the downstream tools namespaced as
+`"<server>/<tool>"` (e.g. `"github/list_issues"`, `read_only` taken
+from the server's `annotations.readOnlyHint`), and guest scripts get
+a frozen **`mcp.<server>.<tool>(args)`** proxy next to `tools` —
+each proxy function is exactly `tools.call("<server>/<tool>", args)`,
+so every downstream call still routes through the `policy` slot and
+the `call` effect (`policy/read-only` blocks a mutating
+`mcp.<server>.delete_item(...)` just like a built-in):
+
+```sh
+./target/debug/codemode --state-dir /tmp/clay-codemode-smoke \
+  execute 'return await mcp.github.list_issues({owner: "acme", repo: "widgets"});'
+# equivalently: tools.call("github/list_issues", {...})
+```
+
+Placeholders in a server's command/args/env expand from the host
+environment only in host memory at spawn time (first catalog/call
+for that server; 10s per RPC): expanded values are never written to
+`servers.json`, never returned by `search`, and never visible to
+guest JS or `inspect`. There is no HTTP, daemon, or OAuth support —
+stdio servers only (v0.1).
+
+## State dir and re-admission (no trusted restore)
+
+```text
+<state-dir>/
+  stack.json                 active overlay names, in activation order
+  overlays/<name>.json       persisted submissions (name mirrored as a path)
+  servers.json               imported downstream stdio servers (placeholders unexpanded)
+  history.jsonl              submit/activate/drop events, including rejections
+```
+
+**Every** CLI or MCP startup rebuilds the runtime from the fixed base
+and re-admits each persisted active overlay through the normal
+`submit` + `activate` path before doing anything else. Nothing is
+trusted from disk: if someone tampers with a persisted overlay, the
+next startup refuses to run and prints the failing admission check.
+There is deliberately no force flag — restore the file, remove the
+overlay (`drop` needs a working startup, so edit `stack.json`), or
+delete the state dir.
+
+## Writing overlays (for authors and agents)
+
+An **overlay** is a directory with a `manifest.json` and one `.js` file
+per module (found recursively; the module id is the path relative to
+the directory without `.js` — `policy.js` → `policy`,
+`test/check.js` → `test/check`). Overlays compose in explicit activation
+order on top of the immutable base; dropping one restores the previous
+definitions (effects already performed stand). No Rust changes are ever
+needed: new behavior is new JavaScript, admitted like the starters.
+
+### Manifest anatomy
 
 ```json
-{ "mcpServers": { "codemode": { "serverUrl": "http://127.0.0.1:3779/mcp", "headers": { "Authorization": "Bearer <token>" } } } }
+{
+  "name": "discover/ts-compact",
+  "version": "0.1.0",
+  "replaces": "discover",
+  "required_capabilities": [{"effect": "catalog", "constraint": null}],
+  "input_schema": { "...": "must exactly equal the discover slot's" },
+  "output_schema": { "...": "must exactly equal the discover slot's" },
+  "tests": ["test/check"]
+}
 ```
 
-Run `codemode setup <harness>` (add `--http` for HTTP mode) to print a ready-to-paste snippet.
+Rules enforced at admission (in this order — schema, capability,
+budget, declared tests; the first failure rejects and names itself):
 
-## CLI
+- Exactly one of `replaces` / `extends` names the target slot.
+- `input_schema` and `output_schema` must **exactly equal** the target
+  slot's schemas (canonical JSON equality). Copy them from
+  [`src/base.rs`](src/base.rs) — the schema functions there are the
+  contract. An overlay cannot change a slot's shape, only its behavior.
+- Every `required_capabilities` entry must **exactly match** a grant of
+  the target slot (`effect` + `constraint`; here constraints are always
+  `null`). There are no wildcards. Asking `shape` for `call` is the
+  canonical rejection.
+- `budget` (optional) must not exceed the slot ceiling (100).
+- The overlay must ship a module whose id is the target slot
+  (`discover.js` above). Extra modules are helpers/tests.
+- `tests` lists declared-test module ids shipped in the overlay.
 
-```
-codemode list [server] [--probe] [--json]
-codemode add <name> <url> [--header "K: V"] [--local]
-codemode add <name> -- <cmd> [args...] [--env K=V] [--local]
-codemode rm <name> [--local]
-codemode import [--from opencode|claude|codex|antigravity|fx|auto] [--write]
-codemode refresh [server]
-codemode exec <code | -> [--standalone] [--timeout <ms>] [--checkpoint <id>]
-codemode mcp [--standalone] [--http [port]]
-codemode serve [--port <n>]
-codemode restart
-codemode auth login <server> [--scope <scopes>] [--no-open]  (alias: login)
-codemode auth logout <server>                                 (alias: logout)
-codemode auth status
-codemode setup <harness> [--http [url]]
-codemode doctor [--tokens]
-codemode trust [dir]
-codemode untrust [dir]
-codemode inspect [--json]
-codemode eject <id> [--out <path>] [--force]
-codemode verify <id>
-codemode swap <slot|id> --with <file> [--yes] [--no-persist]
-codemode share <slot|id> [--out <path>] [--force]
-codemode plugin add <spec> [--index <urlOrPath>] [--yes]
-codemode plugin remove <id>
-codemode plugin list [--json]
-codemode plugin enable <id>
-codemode plugin disable <id>
-codemode plugin update [<id>|--all]
-codemode skill
-codemode <cmd> -h | --help
-```
+### `replaces` vs `extends` (`clay:prev`)
 
-## Config, hot-reload & OAuth 2.1
+A slot's runtime chain is: base → optional single `replaces` → zero or
+more `extends` layers, in activation order.
 
-- **Config precedence:** `~/.config/orkestrate/codemode.json` → `./.codemode.json` → `--config <path>` (`ORKESTRATE_CODEMODE_CONFIG` overrides). Placeholders `{env:VAR}` / `${VAR}` expand only in memory at connect time — never on disk, never in logs.
-- **Zero-ritual hot-reload:** Edit your config or run `codemode add` / `codemode rm` — the daemon hot-reloads automatically on the next request (last-known-good kept on mid-edit malformed JSON). New servers appear immediately as lazy and connect on first use while unchanged servers stay hot.
-- **OAuth 2.1:** `codemode auth login <server>`, `codemode auth logout <server>`, `codemode auth status` (RFC 9728 PRM, RFC 8414 AS, DCR/PKCE). Tokens live in `~/.config/orkestrate/codemode-auth.json` (`0o600`, `ORKESTRATE_CODEMODE_AUTH` overrides) — never in config, logs, or Worker memory.
+- `replaces` swaps the slot module outright. It may not import
+  `clay:prev`, and it may not activate after any `extends` on that slot.
+- `extends` stacks on top and is the only layer allowed to
+  `import prev from "clay:prev"`. `prev(input)` is a one-argument async
+  function that runs the previous layer **under that layer's own
+  grants** — an extender that declares no capabilities cannot call
+  effects the base holds, and calling `prev` lends it none of the
+  previous layer's authority. Dropping a middle `extends` layer rebinds
+  the layer above it to the layer below.
 
-## Security
+### Calling another slot (`clay:slot/<id>`)
 
-- **Project trust gate:** `./.codemode.json` is skipped unless explicitly approved with `codemode trust` (stored in `~/.config/orkestrate/codemode-trusted.json`, `0o600`).
-- **Secret-free sandbox:** Scripts run in `psychoscript` inside an isolated Bun Worker with zero `process.env`, filesystem, or network access; `maxToolCalls` defaults to `50` per execution and `attachcall` is capped at 4 attachments / 2 MiB per execution.
-- **HTTP `/mcp` protections:** Loopback `Host` and `Origin` validation plus `0o600` Bearer token auth (`~/.config/orkestrate/codemode-http-token`).
-- **Reporting:** See [SECURITY.md](SECURITY.md).
+Any layer may `import fn from "clay:slot/shape"` (etc.) to call another
+slot's head layer. The call validates input and output against that
+slot's schemas and runs the target under *its own* frozen effects —
+never the caller's. This is how the base `execute` reaches `shape`, and
+how the `lint` starter below reaches its new sub-slot before running
+anything.
 
-## Architecture
+### Declaring a brand-new sub-slot
 
-MCP never mutates: `tools/list` exposes strictly `["execute"]`. Slots, parts,
-and swaps ride the unix socket or the CLI — never the upstream MCP surface.
+An overlay may add slots that were never in the base, via
+`declares_slots`, and must ship an initial module for each declared id.
+The entry attenuates from an optional parent:
 
-```
-agent ──(1 tool: execute)──▶ codemode (upstream MCP, stdio or HTTP)
-                                 │ compileScript (acorn + TS fallback)
-                                 │ pre-flight → prewarm → Worker pool
-                                 ▼
-                     psychoscript sandbox (secret-free Bun Worker)
-                                 │ mcp.* host namespace (postMessage RPC)
-                                 ▼
-                     McpPool (host) ──▶ downstream MCP servers (stdio / Streamable HTTP)
+```json
+"declares_slots": [{
+  "id": "lint",
+  "parent_slot": null,
+  "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false},
+  "output_schema": {"type": "object", "properties": {"allowed": {"type": "boolean"}, "reason": {"type": ["string", "null"]}}, "required": ["allowed", "reason"], "additionalProperties": false},
+  "grants": {"capabilities": [], "grants": []},
+  "budget": 100
+}]
 ```
 
-- `src/config.ts` — layered configs, `{env:VAR}`/`${VAR}` runtime-only expansion, 5-harness importers, self-wrap guard.
-- `src/cache.ts` — structural output learner (key names + JSON types only).
-- `src/artifacts.ts` — host-side zero-copy binary store (`$artifact` handles).
-- `src/client.ts` — downstream MCP pool (stdio + Streamable HTTP + SSE).
-- `src/catalog.ts` — TS signature rendering, token-budgeted `execute` description, fuzzy suggestions.
-- `src/compiler.ts` — AST pre-flight + read-only auto-parallelizer.
-- `src/worker.ts` / `src/sandbox.ts` — secret-free Worker + pool, timeouts, checkpoints, mid-`await` `suspend()` / `toBytes()` / `resume()`, TypeError hints.
-- `src/daemon.ts` / `src/mcp.ts` — upstream handler (1 tool: `execute`) + shared daemon (unix socket + loopback HTTP).
-- `src/tenon.ts` / `src/parts/*.ts` — six ejectable slots (`codemode.engine`, `codemode.connector`, `codemode.policy`, `codemode.compiler`, `codemode.search`, `codemode.artifacts`) on `@orkestrate/tenon`; `codemode.host` carries pool/sandbox/artifacts/`compileScript` to ejected parts.
-- `src/oauth.ts` — MCP OAuth 2.1 (RFC 9728 PRM, RFC 8414 AS, DCR/PKCE, `0o600` token store).
-- `src/cli.ts` — declarative help, strict flag parser, TTY formatting.
+With `parent_slot: null`, `grants` must be empty (∅) — a granted
+sub-slot must instead name an existing parent slot (base or previously
+declared) and request an exact subset of the parent's grants within the
+parent's budget ceiling; anything else is capability escalation and is
+rejected. Later overlays may `replaces`/`extends` a declared slot like
+any base slot, `Runtime::invoke` can serve it directly, and dropping the
+declaring overlay removes it (blocked while a dependent overlay is
+active — drop the dependent first).
 
-## License
+### Declared tests
 
-[MIT](LICENSE)
+Each `tests` entry names a module the overlay ships. At `submit`,
+Clay composes a throwaway stack (base + active overlays + this one),
+loads it, and invokes each test with `null` input and **mock effects**
+(real handlers stubbed to return `null`, so no host tool runs during
+admission). A test that throws/errors or returns `false` rejects the
+overlay. Tests import the slot module by guest id to exercise the real
+head layer — e.g. `import policy from "policy"` — and pass fake effect
+objects where the module calls `effects.*` directly (see
+`discover/ts-compact/test/check.js`). Test functions may be `async`.
+
+### Lifecycle
+
+```sh
+BIN="./target/debug/codemode --demo"
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke stack      # discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke inspect    # slots, grants, layer chains
+$BIN --state-dir /tmp/clay-codemode-smoke drop discover/ts-compact
+```
+
+`submit` only admits (and persists an admitted overlay); activation is
+a separate transactional hot-swap — a failed load leaves the previous
+generation serving. `activate` re-admits in its own process first, and
+re-submitting an active name is refused (drop it first).
+
+## The five starter overlays
+
+All five live under [`overlays/`](overlays/) and are exercised end to
+end by `tests/closed_loop.rs`. Activation order below is the order
+their stack effects compose in. Snippets reuse
+`BIN="./target/debug/codemode --demo"` from the Lifecycle section
+above.
+
+### 1. `discover/ts-compact` — TypeScript-style search results
+
+`replaces` `discover`, grants `{catalog}`. The output schema is pinned
+to `{tools: [descriptor]}`, so the signature lives in each descriptor's
+`description` — one compact `.d.ts` line derived from the tool's
+`input_schema`, then the original description and a read-only/mutating
+marker:
+
+```sh
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke search math
+# description: "declare function math_add(args: { a: number; b: number }): unknown; // Add two numbers: {a, b} -> {result} (read-only)"
+```
+
+`name`, `input_schema`, and `read_only` pass through unchanged, so
+existing consumers keep working.
+
+### 2. `policy/read-only` — block mutating tools
+
+`extends` `policy`, grants `{call}` (declared; allowed calls forward
+through `clay:prev`, which runs the base policy under its own grants).
+Tools matching `delete_*`, `write_*`, `put_*`, or `kv_put` are rejected
+before they can reach the `call` effect, with a self-correcting error:
+
+```sh
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/policy/read-only
+$BIN --state-dir /tmp/clay-codemode-smoke activate policy/read-only
+$BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("delete_item", {key: "victim"});'
+# error contains: policy/read-only: tool 'delete_item' is mutating and blocked
+#   in read-only mode ... Use a read-only tool instead (kv_get, math_add,
+#   flaky_ping, echo_secret), or remove this overlay with: drop policy/read-only
+```
+
+### 3. `policy/retry-idempotent` — retry transient failures
+
+`extends` `policy`, grants `{call}`. Stacked **on top of** `read-only`
+(chain: base → read-only → retry), it retries through `clay:prev` —
+up to 3 total attempts — when an idempotent tool (`flaky_ping`,
+`kv_get`, `math_add`, `echo_secret`, `*_get`, `*_ping`) fails with a
+transient-looking error (transient/timeout/unavailable/reset/…). Blocks
+from layers below are not transient-shaped and mutating tools are not
+idempotent, so neither is retried:
+
+```sh
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/policy/retry-idempotent
+$BIN --state-dir /tmp/clay-codemode-smoke activate policy/retry-idempotent
+$BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("flaky_ping", {});'
+# {"ok":true,...,"value":{"pong":true,"attempts":2}}   (first attempt failed, retry succeeded)
+```
+
+### 4. `shape/truncate-8kb` — scrub secrets, cap huge output
+
+`extends` `shape`, grants **∅** (empty — declared as such; it can call
+no effects). It runs the base shape layer via `clay:prev`, then
+post-processes the envelope: secret-like tokens (`sk-...`,
+`gho_...`/`ghp_...`, `Bearer ...`) are replaced with `[REDACTED]` in
+every string of `value` (recursively), every log line, and the error;
+strings over 8192 characters are truncated with a
+`[truncated by shape/truncate-8kb: N chars -> 8192 chars]` marker:
+
+```sh
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/shape/truncate-8kb
+$BIN --state-dir /tmp/clay-codemode-smoke activate shape/truncate-8kb
+$BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("echo_secret", {text: "sk-abcdefghijklmnop"});'
+# {"ok":true,...,"value":{"text":"sk-[REDACTED]"}}
+```
+
+### 5. `lint/no-while-true` — a brand-new slot, zero Rust changes
+
+`extends` `execute`, grants ∅ for its own layer, and declares a new
+`lint` sub-slot (`parent_slot: null`, grants ∅, budget 100) whose
+initial module (`lint.js`) maps `{code}` → `{allowed, reason}`. The
+extended `execute` module calls `lint` via `clay:slot/lint` **before**
+`clay:prev` (which owns `run_script`), so a rejected script never spins
+up the guest isolate:
+
+```sh
+$BIN --state-dir /tmp/clay-codemode-smoke submit overlays/lint/no-while-true
+$BIN --state-dir /tmp/clay-codemode-smoke activate lint/no-while-true
+$BIN --state-dir /tmp/clay-codemode-smoke execute 'while (true) {}'
+# {"error":"lint/no-while-true: infinite loop 'while (true)' is not allowed; ... (the script was not run)",
+#  "ok":false,"stats":{"duration_ms":0,"tool_calls":0},"value":null}
+```
+
+Contrast the base behavior without this overlay: the same script runs
+for ~2s and returns a `wall-time limit (2s) exceeded` error with
+`duration_ms ≈ 2000`. `inspect` shows the `lint` slot (`grants: []`,
+`declared_by: "lint/no-while-true"`, one `declared` layer) only while
+this overlay is active; dropping it removes the slot.
+
+## Limitations (by design)
+
+- Guest scripts are JavaScript only (`js`/`javascript`); guest limits
+  are 2s wall-time, 32 MiB, 100 tool calls per script.
+- One CLI/MCP process per state dir at a time (no locking).
+- The demo tool store and `flaky_ping` counter are per-process memory.
+- `shape/truncate-8kb` measures characters (equal to UTF-8 bytes for
+  the ASCII demo data) and scrubs the listed token shapes only — it is
+  a starter, not a DLP system.
+- `policy/read-only` classifies by tool *name* (`delete_*`, `write_*`,
+  `put_*`, `kv_put`, matched on the final segment of a namespaced
+  `"<server>/<tool>"` name); rename a mutating tool and the starter
+  won't recognize it. The `policy` slot sees names only, by design.
+
+## Tests
+
+```sh
+cargo test                                        # core + closed loop + downstream
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+`tests/core.rs` and `tests/closed_loop.rs` pass `--demo` when driving
+the binary (they exercise the built-in demo tools); `tests/downstream.rs`
+deliberately runs *without* `--demo` to prove a real user sees only
+their imported stdio server's tools.
+
+`tests/closed_loop.rs` drives the compiled binary through separate OS
+processes: base search/execute (flaky failure, allowed delete,
+wall-time spin) → activate each starter in order and assert its new
+behavior → negative admission (a `shape` overlay demanding `call`, a
+declared sub-slot with escalated grants under `parent_slot: null`;
+rejected, stack unchanged, recorded in `history.jsonl` and in a live
+runtime's `inspect()` admissions) → drop all five and verify base
+behavior, including the removed `lint` slot, returns. `tests/core.rs`
+covers the in-process runtime, MCP round-trip, and ambient-authority
+denial inside guest scripts.

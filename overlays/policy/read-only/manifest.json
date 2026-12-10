@@ -1,0 +1,19 @@
+{
+  "name": "policy/read-only",
+  "version": "0.1.0",
+  "extends": "policy",
+  "required_capabilities": [
+    {"effect": "call", "constraint": null}
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "tool": {"type": "string"},
+      "args": {}
+    },
+    "required": ["tool"],
+    "additionalProperties": false
+  },
+  "output_schema": {},
+  "tests": ["test/check"]
+}

@@ -1,0 +1,47 @@
+{
+  "name": "shape/truncate-8kb",
+  "version": "0.1.0",
+  "extends": "shape",
+  "required_capabilities": [],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "ok": {"type": "boolean"},
+      "value": {},
+      "logs": {"type": "array", "items": {"type": "string"}},
+      "error": {"type": ["string", "null"]},
+      "stats": {
+        "type": "object",
+        "properties": {
+          "duration_ms": {"type": "integer"},
+          "tool_calls": {"type": "integer"}
+        },
+        "required": ["duration_ms", "tool_calls"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["ok", "value", "logs", "error", "stats"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "ok": {"type": "boolean"},
+      "value": {},
+      "logs": {"type": "array", "items": {"type": "string"}},
+      "error": {"type": ["string", "null"]},
+      "stats": {
+        "type": "object",
+        "properties": {
+          "duration_ms": {"type": "integer"},
+          "tool_calls": {"type": "integer"}
+        },
+        "required": ["duration_ms", "tool_calls"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["ok", "value", "logs", "error", "stats"],
+    "additionalProperties": false
+  },
+  "tests": ["test/check"]
+}

@@ -1,0 +1,14 @@
+[package]
+name = "codemode"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+clay-core = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.2" }
+clay-isolate-quickjs = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Host executor for the async Runtime/isolate APIs (multi-thread
+# runtime in main: guest scripts re-enter the parent Runtime, and
+# `Promise.all` tool calls run concurrently).
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "io-std", "io-util", "sync", "time", "process"] }

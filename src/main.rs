@@ -1,0 +1,441 @@
+//! `codemode`: the file-backed Clay codemode CLI.
+//!
+//! Commands: `search <query>`, `execute <code> [--lang js]`,
+//! `submit <dir>`, `activate <name>`, `drop <name>`, `inspect`,
+//! `stack`, `import <path>`, `mcp`, with `--state-dir <path>` (default
+//! `./.clay-codemode`) and `--demo` (register the built-in demo
+//! tools; without it the registry starts empty so real users see
+//! only their imported downstream MCP tools).
+//!
+//! Every command rebuilds the `Runtime` from the fixed base and
+//! re-admits every persisted active overlay through
+//! `submit()` + `activate()` (zero-trusted restore, I3) — see
+//! `state.rs`. There is no path from disk to running code that
+//! skips admission.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clay_core::{OverlayName, Runtime};
+use codemode::effects::ToolRegistry;
+use codemode::{base, mcp, state};
+use serde_json::{json, Value};
+
+const USAGE: &str = "\
+codemode — single-tool MCP gateway over Clay
+
+Usage: codemode [--state-dir <path>] [--demo] <command> [args]
+
+Commands:
+  search <query>          Search the tool catalog (discover slot); prints JSON
+  execute <code> [--lang js]
+                          Run JavaScript in the sandbox (execute slot);
+                          prints the ScriptResult JSON. Code may use
+                          `await tools.call(name, args)`,
+                          `await mcp.<server>.<tool>(args)` (downstream
+                          servers, see `import`), and console.log.
+  submit <dir>            Admit an overlay directory (manifest.json + .js modules)
+  activate <name>         Activate a previously submitted overlay
+  drop <name>             Drop an active overlay
+  inspect                 Print runtime.inspect_json()
+  stack                   List active overlays, one per line
+  import <path>           Import downstream stdio MCP servers from a client
+                          config (mcpServers / mcp) into <state-dir>/servers.json;
+                          codemode self-references and non-stdio entries are
+                          skipped (stderr). Guest scripts then reach them as
+                          mcp.<server>.<tool>(args) / tools.call(<server>/<tool>, args).
+  mcp                     Run the stdio JSON-RPC MCP server (search/execute tools)
+
+Options:
+  --state-dir <path>      State directory (default ./.clay-codemode). Holds the
+                          persisted overlay stack and servers.json; every startup
+                          re-admits the active overlays from disk.
+  --demo                  Register the built-in demo tools (kv_get, kv_put,
+                          math_add, flaky_ping, delete_item, echo_secret) for
+                          trying codemode / the starter overlays. Without it
+                          the registry starts empty: only tools from imported
+                          downstream MCP servers (see `import`) are visible.";
+
+fn main() {
+    // Multi-thread runtime: guest scripts re-enter the parent
+    // Runtime and `Promise.all` tool calls run concurrently.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    let code = match runtime.block_on(dispatch()) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("error: {message}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn dispatch() -> Result<(), String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (state_dir, demo, rest) = extract_global_flags(&argv)?;
+    if rest.is_empty() {
+        return Err(format!("missing command\n{USAGE}"));
+    }
+    match rest[0].as_str() {
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "search" => cmd_search(&state_dir, demo, &rest[1..]).await,
+        "execute" => cmd_execute(&state_dir, demo, &rest[1..]).await,
+        "submit" => cmd_submit(&state_dir, demo, &rest[1..]).await,
+        "activate" => cmd_activate(&state_dir, demo, &rest[1..]).await,
+        "drop" => cmd_drop(&state_dir, demo, &rest[1..]).await,
+        "inspect" => cmd_inspect(&state_dir, demo).await,
+        "stack" => cmd_stack(&state_dir, demo).await,
+        "import" => cmd_import(&state_dir, &rest[1..]).await,
+        "mcp" => cmd_mcp(&state_dir, demo).await,
+        other => Err(format!("unknown command '{other}'\n{USAGE}")),
+    }
+}
+
+/// Build the per-process runtime: empty registry by default (real
+/// users see only their imported downstream tools), or the built-in
+/// demo tools with `--demo`.
+async fn build(state_dir: &Path, demo: bool) -> Result<std::sync::Arc<Runtime>, String> {
+    let registry = if demo {
+        ToolRegistry::with_builtins()
+    } else {
+        ToolRegistry::new()
+    };
+    state::build_runtime_with_registry(state_dir, registry).await
+}
+
+/// Pull every `--state-dir <path>` / `--state-dir=<path>` and every
+/// `--demo` out of the argument list (before or after the
+/// subcommand); the first remaining token is the command.
+fn extract_global_flags(argv: &[String]) -> Result<(PathBuf, bool, Vec<String>), String> {
+    let mut state_dir = PathBuf::from(state::DEFAULT_STATE_DIR);
+    let mut demo = false;
+    let mut rest = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = &argv[index];
+        if arg == "--demo" {
+            demo = true;
+            index += 1;
+        } else if arg == "--state-dir" {
+            let value = argv
+                .get(index + 1)
+                .ok_or_else(|| "--state-dir requires a path".to_string())?;
+            state_dir = PathBuf::from(value);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--state-dir=") {
+            if value.is_empty() {
+                return Err("--state-dir requires a non-empty path".to_string());
+            }
+            state_dir = PathBuf::from(value);
+            index += 1;
+        } else {
+            rest.push(arg.clone());
+            index += 1;
+        }
+    }
+    Ok((state_dir, demo, rest))
+}
+
+async fn cmd_search(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(format!("search requires a query\n{USAGE}"));
+    }
+    let query = args.join(" ");
+    let runtime = build(state_dir, demo).await?;
+    let result = runtime
+        .invoke(&base::discover_id(), json!({"query": query}))
+        .await
+        .map_err(|error| format!("search failed in discover slot: {error}"))?;
+    print_json(&result)
+}
+
+async fn cmd_execute(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    let (code, language) = parse_execute_args(args)?;
+    let runtime = build(state_dir, demo).await?;
+    let result = runtime
+        .invoke(
+            &base::execute_id(),
+            json!({"language": language, "code": code}),
+        )
+        .await
+        .map_err(|error| format!("execute failed in execute slot: {error}"))?;
+    // A guest failure is reported in the envelope (`ok: false`),
+    // not as a CLI failure: the script ran and was shaped.
+    print_json(&result)
+}
+
+/// `execute` arguments: code tokens joined with spaces, plus an
+/// optional `--lang <language>` / `--lang=<language>` anywhere.
+fn parse_execute_args(args: &[String]) -> Result<(String, String), String> {
+    let mut language = "js".to_string();
+    let mut code_parts: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--lang" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "execute: --lang requires a language".to_string())?;
+            language = value.clone();
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--lang=") {
+            if value.is_empty() {
+                return Err("execute: --lang requires a non-empty language".to_string());
+            }
+            language = value.to_string();
+            index += 1;
+        } else {
+            code_parts.push(arg.clone());
+            index += 1;
+        }
+    }
+    if code_parts.is_empty() {
+        return Err(format!("execute requires code\n{USAGE}"));
+    }
+    Ok((code_parts.join(" "), language))
+}
+
+fn print_json(value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string(value)
+        .map_err(|error| format!("failed to render result: {error}"))?;
+    println!("{text}");
+    Ok(())
+}
+
+async fn cmd_submit(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(format!(
+            "submit requires exactly one overlay directory\n{USAGE}"
+        ));
+    }
+    let runtime = build(state_dir, demo).await?;
+    let overlay = state::load_overlay_dir(Path::new(&args[0]))?;
+    let name = overlay.name().clone();
+    if runtime.stack().contains(&name) {
+        return Err(format!(
+            "overlay '{name}' is already active; drop it before re-submitting"
+        ));
+    }
+    let report = runtime.submit(overlay.clone()).await;
+    let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
+    if report.is_admitted() {
+        state::persist_overlay(state_dir, &overlay)?;
+        state::append_history(
+            state_dir,
+            json!({"event": "submit", "overlay": name.as_str(), "outcome": "admitted", "checks": checks}),
+        );
+        println!("overlay '{name}' admitted");
+        print!("{}", state::format_checks(&report));
+        Ok(())
+    } else {
+        state::append_history(
+            state_dir,
+            json!({"event": "submit", "overlay": name.as_str(), "outcome": "rejected", "checks": checks}),
+        );
+        Err(format!(
+            "overlay '{name}' rejected:\n{}",
+            state::format_checks(&report)
+        ))
+    }
+}
+
+async fn cmd_activate(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(format!(
+            "activate requires exactly one overlay name\n{USAGE}"
+        ));
+    }
+    let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
+    let runtime = build(state_dir, demo).await?;
+    if runtime.stack().contains(&name) {
+        return Err(format!("overlay '{name}' is already active"));
+    }
+    let overlay = state::load_persisted_overlay(state_dir, &name)?;
+    let report = runtime.submit(overlay).await;
+    if !report.is_admitted() {
+        let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
+        state::append_history(
+            state_dir,
+            json!({
+                "event": "activate",
+                "overlay": name.as_str(),
+                "outcome": "rejected",
+                "checks": checks,
+            }),
+        );
+        return Err(format!(
+            "overlay '{name}' was rejected on re-admission:\n{}",
+            state::format_checks(&report)
+        ));
+    }
+    let admitted = report
+        .into_admitted()
+        .ok_or_else(|| format!("re-admission of '{name}' produced no token"))?;
+    if let Err(error) = runtime.activate(admitted).await {
+        state::append_history(
+            state_dir,
+            json!({"event": "activate", "overlay": name.as_str(), "outcome": "load_failed", "error": error.to_string()}),
+        );
+        return Err(format!("activating overlay '{name}' failed: {error}"));
+    }
+    state::write_stack(state_dir, &runtime.stack())?;
+    state::append_history(
+        state_dir,
+        json!({"event": "activate", "overlay": name.as_str(), "outcome": "activated"}),
+    );
+    println!("activated '{name}'");
+    Ok(())
+}
+
+async fn cmd_drop(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(format!("drop requires exactly one overlay name\n{USAGE}"));
+    }
+    let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
+    let runtime = build(state_dir, demo).await?;
+    // Fully qualified: `Arc<Runtime>` autoderefs to `Drop::drop`
+    // before `Runtime::drop` in method resolution.
+    Runtime::drop(&runtime, &name)
+        .await
+        .map_err(|error| format!("dropping overlay '{name}' failed: {error}"))?;
+    state::write_stack(state_dir, &runtime.stack())?;
+    state::append_history(
+        state_dir,
+        json!({"event": "drop", "overlay": name.as_str(), "outcome": "dropped"}),
+    );
+    println!("dropped '{name}'");
+    Ok(())
+}
+
+async fn cmd_inspect(state_dir: &Path, demo: bool) -> Result<(), String> {
+    let runtime = build(state_dir, demo).await?;
+    let text = runtime
+        .inspect_json()
+        .map_err(|error| format!("inspect failed: {error}"))?;
+    println!("{text}");
+    Ok(())
+}
+
+async fn cmd_stack(state_dir: &Path, demo: bool) -> Result<(), String> {
+    let runtime = build(state_dir, demo).await?;
+    print_stack(&runtime);
+    Ok(())
+}
+
+fn print_stack(runtime: &Runtime) {
+    let stack = runtime.stack();
+    if stack.is_empty() {
+        println!("(base only)");
+    } else {
+        for name in stack {
+            println!("{name}");
+        }
+    }
+}
+
+/// `import <path>`: read a standard MCP client config
+/// (`mcpServers` / `mcp`), skip codemode self-references and
+/// non-stdio entries with a stderr notice each, and merge the stdio
+/// servers into `<state-dir>/servers.json` with `${VAR}` /
+/// `{env:VAR}` placeholders preserved unexpanded.
+async fn cmd_import(state_dir: &Path, args: &[String]) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(format!("import requires exactly one config path\n{USAGE}"));
+    }
+    let path = Path::new(&args[0]);
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read import config {}: {error}", path.display()))?;
+    let imported = state::import_downstream_servers(state_dir, &text)?;
+    for notice in &imported.notices {
+        eprintln!("{notice}");
+    }
+    let servers_path = state_dir.join("servers.json");
+    if imported.servers.is_empty() {
+        println!(
+            "imported 0 downstream server(s) into {} (see stderr for skips)",
+            servers_path.display()
+        );
+    } else {
+        let names: Vec<&str> = imported.servers.keys().map(String::as_str).collect();
+        println!(
+            "imported {} downstream server(s) into {}: {}",
+            imported.servers.len(),
+            servers_path.display(),
+            names.join(", ")
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_mcp(state_dir: &Path, demo: bool) -> Result<(), String> {
+    let runtime = build(state_dir, demo).await?;
+    mcp::serve_stdio(runtime).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn execute_args_extract_lang_and_join_code() {
+        assert_eq!(
+            parse_execute_args(&strings(&["return 1;", "--lang", "javascript"])).unwrap(),
+            ("return 1;".to_string(), "javascript".to_string())
+        );
+        assert_eq!(
+            parse_execute_args(&strings(&["--lang=js", "return", "2;"])).unwrap(),
+            ("return 2;".to_string(), "js".to_string())
+        );
+        assert_eq!(
+            parse_execute_args(&strings(&["return 3;"])).unwrap(),
+            ("return 3;".to_string(), "js".to_string())
+        );
+        assert!(parse_execute_args(&[]).is_err());
+        assert!(parse_execute_args(&strings(&["--lang"])).is_err());
+    }
+
+    #[test]
+    fn state_dir_and_demo_flags_are_extracted_anywhere() {
+        let (dir, demo, rest) =
+            extract_global_flags(&strings(&["--state-dir", "/tmp/s", "search", "kv"])).unwrap();
+        assert_eq!(dir, PathBuf::from("/tmp/s"));
+        assert!(!demo);
+        assert_eq!(rest, strings(&["search", "kv"]));
+        let (dir, demo, rest) =
+            extract_global_flags(&strings(&["stack", "--state-dir=/tmp/t"])).unwrap();
+        assert_eq!(dir, PathBuf::from("/tmp/t"));
+        assert!(!demo);
+        assert_eq!(rest, strings(&["stack"]));
+        // `--demo` is recognized before or after the subcommand.
+        let (_, demo, rest) = extract_global_flags(&strings(&[
+            "--demo",
+            "--state-dir",
+            "/tmp/s",
+            "search",
+            "kv",
+        ]))
+        .unwrap();
+        assert!(demo);
+        assert_eq!(rest, strings(&["search", "kv"]));
+        let (_, demo, rest) = extract_global_flags(&strings(&["search", "kv", "--demo"])).unwrap();
+        assert!(demo);
+        assert_eq!(rest, strings(&["search", "kv"]));
+    }
+}

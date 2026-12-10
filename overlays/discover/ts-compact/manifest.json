@@ -1,0 +1,38 @@
+{
+  "name": "discover/ts-compact",
+  "version": "0.1.0",
+  "replaces": "discover",
+  "required_capabilities": [
+    {"effect": "catalog", "constraint": null}
+  ],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": {"type": "string"}
+    },
+    "required": ["query"],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "tools": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string"},
+            "input_schema": {"type": "object"},
+            "read_only": {"type": "boolean"}
+          },
+          "required": ["name", "description", "input_schema", "read_only"],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": ["tools"],
+    "additionalProperties": false
+  },
+  "tests": ["test/check"]
+}
