@@ -8,6 +8,18 @@ export default async function test(input, effects) {
     catalog: async function (request) {
       return [
         {
+          name: "github/list_issues",
+          description: "List repo issues",
+          input_schema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+            },
+            required: ["repo"],
+          },
+          read_only: true,
+        },
+        {
           name: "math_add",
           description: "Add two numbers",
           input_schema: {
@@ -23,14 +35,18 @@ export default async function test(input, effects) {
       ];
     },
   };
-  const out = await discover({ query: "math" }, fakeEffects);
+  const out = await discover({ query: "" }, fakeEffects);
   return (
-    out.tools.length === 1 &&
-    out.tools[0].name === "math_add" &&
-    out.tools[0].read_only === true &&
+    out.tools.length === 2 &&
+    out.tools[0].name === "github/list_issues" &&
     out.tools[0].description.indexOf(
-      "declare function math_add(args: { a: number; b: number }): unknown;"
+      "mcp.github.list_issues(args: { repo: string }): Promise<unknown>;"
     ) === 0 &&
-    out.tools[0].description.indexOf("Add two numbers") >= 0
+    out.tools[1].name === "math_add" &&
+    out.tools[1].read_only === true &&
+    out.tools[1].description.indexOf(
+      'tools.call("math_add", args: { a: number; b: number }): Promise<unknown>;'
+    ) === 0 &&
+    out.tools[1].description.indexOf("Add two numbers") >= 0
   );
 }

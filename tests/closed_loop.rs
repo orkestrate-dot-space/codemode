@@ -344,8 +344,9 @@ fn closed_loop_all_five_starter_overlays() {
     let compact = search(&state, "math");
     let description = compact["tools"][0]["description"].as_str().unwrap();
     assert!(
-        description
-            .starts_with("declare function math_add(args: { a: number; b: number }): unknown;"),
+        description.starts_with(
+            r#"tools.call("math_add", args: { a: number; b: number }): Promise<unknown>;"#
+        ),
         "ts-compact signature: {description}"
     );
     assert!(

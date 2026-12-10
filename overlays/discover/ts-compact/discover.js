@@ -38,10 +38,24 @@ function tsType(schema) {
   return "unknown";
 }
 
+function sanitizeIdent(raw) {
+  let out = String(raw || "_").replace(/[^A-Za-z0-9_$]/g, "_");
+  if (/^[0-9]/.test(out)) {
+    out = "_" + out;
+  }
+  return out || "_";
+}
+
 function signature(tool) {
-  const fnName = String(tool.name || "tool").replace(/[^A-Za-z0-9_$]/g, "_");
+  const name = String(tool.name || "tool");
   const args = tsType(tool.input_schema || { type: "object" });
-  return "declare function " + fnName + "(args: " + args + "): unknown;";
+  const slash = name.indexOf("/");
+  if (slash > 0 && slash < name.length - 1) {
+    const server = sanitizeIdent(name.slice(0, slash));
+    const method = sanitizeIdent(name.slice(slash + 1));
+    return "mcp." + server + "." + method + "(args: " + args + "): Promise<unknown>;";
+  }
+  return 'tools.call("' + name + '", args: ' + args + "): Promise<unknown>;";
 }
 
 export default async function main(input, effects) {

@@ -45,6 +45,7 @@ Commands:
                           skipped (stderr). Guest scripts then reach them as
                           mcp.<server>.<tool>(args) / tools.call(<server>/<tool>, args).
   mcp                     Run the stdio JSON-RPC MCP server (search/execute tools)
+  skill                   Print a compact agent cheat-sheet for using and extending codemode
 
 Options:
   --state-dir <path>      State directory (default ./.clay-codemode). Holds the
@@ -55,6 +56,26 @@ Options:
                           trying codemode / the starter overlays. Without it
                           the registry starts empty: only tools from imported
                           downstream MCP servers (see `import`) are visible.";
+
+const SKILL_TEXT: &str = "\
+# codemode — agent quick reference
+
+## 1. Calling tools (Runtime AX)
+- `codemode search <query>` -> discovers tools (empty unless servers imported or `--demo`).
+- `codemode execute '<code>'` -> runs ES2020 JS in QuickJS (zero ambient fs/net/env):
+  - Downstream MCP tools: `await mcp.<server>.<tool>(args)`
+  - Any tool by id:       `await tools.call(\"<name>\", args)`
+  - Parallel calls:       `await Promise.all([...])`; `console.log(...)` -> `logs[]`
+- `codemode inspect` -> JSON snapshot of active slots, grants, schemas, and admissions.
+
+## 2. Authoring overlays (Evolutionary AX)
+An overlay directory has `manifest.json` + ES2020 `.js` modules (`export default async function main(input, effects)`):
+- Slots: `discover` (`catalog`), `execute` (`run_script`), `policy` (`call`), `shape` (grants: `[]`).
+- `replaces`: `<slot>` swaps a slot; `extends`: `<slot>` wraps via `import prev from \"clay:prev\";`.
+- Cross-slot calls: `import fn from \"clay:slot/<id>\";` (target runs with its own grants).
+- New sub-slots: `declares_slots: [{ id, parent_slot, input_schema, output_schema, grants: { capabilities: [], grants: [] }, budget }]`.
+  Note: `required_capabilities` uses `[{ \"effect\": \"call\", \"constraint\": null }]`; `declares_slots[].grants.capabilities` uses `[\"call\"]` (or `[]` when `parent_slot: null`).
+- Lifecycle: `codemode submit <dir>` -> `codemode activate <name>` -> `codemode drop <name>`.";
 
 fn main() {
     // Multi-thread runtime: guest scripts re-enter the parent
@@ -100,6 +121,10 @@ async fn dispatch() -> Result<(), String> {
         "stack" => cmd_stack(&state_dir, demo).await,
         "import" => cmd_import(&state_dir, &rest[1..]).await,
         "mcp" => cmd_mcp(&state_dir, demo).await,
+        "skill" => {
+            println!("{SKILL_TEXT}");
+            Ok(())
+        }
         other => Err(format!("unknown command '{other}'\n{USAGE}")),
     }
 }
@@ -437,5 +462,13 @@ mod tests {
         let (_, demo, rest) = extract_global_flags(&strings(&["search", "kv", "--demo"])).unwrap();
         assert!(demo);
         assert_eq!(rest, strings(&["search", "kv"]));
+    }
+
+    #[test]
+    fn skill_text_covers_runtime_and_overlay_authoring() {
+        assert!(SKILL_TEXT.contains("mcp.<server>.<tool>"));
+        assert!(SKILL_TEXT.contains("clay:prev"));
+        assert!(SKILL_TEXT.contains("clay:slot/"));
+        assert!(SKILL_TEXT.contains("required_capabilities"));
     }
 }

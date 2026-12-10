@@ -409,7 +409,8 @@ marker:
 $BIN --state-dir /tmp/clay-codemode-smoke submit overlays/discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke search math
-# description: "declare function math_add(args: { a: number; b: number }): unknown; // Add two numbers: {a, b} -> {result} (read-only)"
+# description: "tools.call(\"math_add\", args: { a: number; b: number }): Promise<unknown>; // Add two numbers: {a, b} -> {result} (read-only)"
+# (Downstream MCP tools render as `mcp.<server>.<tool>(args: ...): Promise<unknown>;`)
 ```
 
 `name`, `input_schema`, and `read_only` pass through unchanged, so
