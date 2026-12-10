@@ -1,9 +1,8 @@
 //! `codemode`: the file-backed Clay codemode CLI.
 //!
 //! Commands: `search <query>`, `execute <code> [--lang js]`,
-//! `index [--index <path>]`, `install <source> [--index <path>]`,
-//! `new <dir> --slot <slot>`, `submit <dir>`, `activate <name>`,
-//! `drop <name>`, `inspect`, `stack`, `import <path>`, `mcp`, with
+//! `import <path>`, `inspect`, `mcp`, `skill`, and
+//! `plugin <list|install|remove|new|check>`, with
 //! `--state-dir <path>` (default `./.clay-codemode`) and `--demo`
 //! (register the built-in demo tools; without it the registry starts
 //! empty so real users see only their imported downstream MCP tools).
@@ -35,34 +34,49 @@ Commands:
                           `await tools.call(name, args)`,
                           `await mcp.<server>.<tool>(args)` (downstream
                           servers, see `import`), and console.log.
-  index [--index <path>]  List starter plugins from the index (slot, mode, capabilities)
-  install <source> [--index <path>]
-                          Install a plugin: local directory, github:owner/repo[/subpath][@ref],
-                          or a short index name. Runs admission and activates only if admitted.
-  new <dir> --slot <slot> Scaffold a plugin directory (slot: discover|execute|policy|shape)
-  submit <dir>            (advanced) Admit a plugin directory (manifest.json + .js modules)
-  activate <name>         (advanced) Activate a previously submitted plugin
-  drop <name>             Drop an active plugin
-  inspect                 Print runtime.inspect_json()
-  stack                   List active plugins, one per line
   import <path>           Import downstream stdio MCP servers from a client
                           config (mcpServers / mcp) into <state-dir>/servers.json;
                           codemode self-references and non-stdio entries are
                           skipped (stderr). Guest scripts then reach them as
                           mcp.<server>.<tool>(args) / tools.call(<server>/<tool>, args).
+  inspect                 Print runtime.inspect_json()
   mcp                     Run the stdio JSON-RPC MCP server (search/execute tools)
   skill                   Print a compact agent cheat-sheet for using and extending codemode
+  plugin <subcommand>     Manage plugins; run `codemode plugin --help` for subcommands
 
 Options:
   --state-dir <path>      State directory (default ./.clay-codemode). Holds the
                           persisted plugin stack and servers.json; every startup
                           re-admits the active plugins from disk.
-  --index <path>          Index file for `index` / `install` (default: embedded index.json)
   --demo                  Register the built-in demo tools (kv_get, kv_put,
                           math_add, flaky_ping, delete_item, echo_secret) for
                           trying codemode / the starter plugins. Without it
                           the registry starts empty: only tools from imported
                           downstream MCP servers (see `import`) are visible.";
+
+const PLUGIN_USAGE: &str = "\
+codemode plugin — manage plugins
+
+Usage: codemode [--state-dir <path>] [--demo] plugin <subcommand> [args]
+
+Subcommands:
+  list [--available] [--index <path>]
+                          List active plugins, one per line ((base only) when none).
+                          With --available, list starter plugins from the index
+                          (slot, mode, capabilities badge, description).
+  install <source> [--index <path>]
+                          Install a plugin: local directory, github:owner/repo[/subpath][@ref],
+                          or a short index name. Runs admission and activates only if admitted.
+  remove <name>           Deactivate an active plugin (alias: rm)
+  new <dir> --slot <slot> Scaffold a plugin directory (slot: discover|execute|policy|shape)
+  check <dir>             Dry-run admission for a plugin directory (schema, capability,
+                          budget, declared tests); prints the report without installing.
+
+Options:
+  --index <path>          Index file for `plugin list --available` / `plugin install`
+                          (default: embedded index.json)
+  --state-dir <path>      State directory (default ./.clay-codemode); see `codemode --help`.
+  --demo                  Register the built-in demo tools; see `codemode --help`.";
 
 const SKILL_TEXT: &str = "\
 # codemode — agent quick reference
@@ -76,9 +90,9 @@ const SKILL_TEXT: &str = "\
 - `codemode inspect` -> JSON snapshot of active slots, grants, schemas, and admissions.
 
 ## 2. Authoring plugins (Evolutionary AX)
-A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one with `codemode new <dir> --slot <discover|execute|policy|shape>` (exact slot schemas, a `clay:prev` pass-through module, and a passing declared test pre-filled), then `codemode install <dir>`:
-- Distribution: `codemode index [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted.
-- Advanced lifecycle: `codemode submit <dir>` -> `codemode activate <name>` -> `codemode drop <name>` (same admission gate, split in two).
+A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one with `codemode plugin new <dir> --slot <discover|execute|policy|shape>` (exact slot schemas, a `clay:prev` pass-through module, and a passing declared test pre-filled), verify it with `codemode plugin check <dir>`, then `codemode plugin install <dir>`:
+- Distribution: `codemode plugin list --available [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode plugin list` shows active plugins, one per line. `codemode plugin install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted. `codemode plugin check <dir>` runs the same admission checks as a dry run, without installing.
+- Lifecycle: `codemode plugin remove <name>` (alias `codemode plugin rm <name>`) deactivates an active plugin; previous definitions return.
 - Auto-discovery: `<dir>/<slot>.js` becomes module `<slot>`; `<dir>/test/check.js` becomes module `\"test/check\"` (relative path, `.js` stripped).
 - Module entry: `export default async function main(input, effects) { ... }`
 - Slots & grants: `discover` (`catalog`), `execute` (`run_script`), `policy` (`call`), `shape` (grants: `[]`).
@@ -100,7 +114,7 @@ A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one w
   ```
 - New sub-slots: `declares_slots: [{ id, parent_slot, input_schema, output_schema, grants: { capabilities: [], grants: [] }, budget }]`.
   Note: `required_capabilities` uses `[{ \"effect\": \"call\", \"constraint\": null }]`; `declares_slots[].grants.capabilities` uses `[\"call\"]` (or `[]` when `parent_slot: null`).
-- Lifecycle: `codemode new <dir> --slot <slot>` -> `codemode install <dir>` -> `codemode drop <name>` (or the advanced `submit`/`activate` pair above).";
+- Lifecycle: `codemode plugin new <dir> --slot <slot>` -> `codemode plugin check <dir>` -> `codemode plugin install <dir>` -> `codemode plugin remove <name>`.";
 
 fn main() {
     // Multi-thread runtime: guest scripts re-enter the parent
@@ -139,16 +153,10 @@ async fn dispatch() -> Result<(), String> {
         }
         "search" => cmd_search(&state_dir, demo, &rest[1..]).await,
         "execute" => cmd_execute(&state_dir, demo, &rest[1..]).await,
-        "index" => cmd_index(&rest[1..], global_index.as_deref()),
-        "install" => cmd_install(&state_dir, demo, &rest[1..], global_index.as_deref()).await,
-        "new" => cmd_new(&rest[1..]),
-        "submit" => cmd_submit(&state_dir, demo, &rest[1..]).await,
-        "activate" => cmd_activate(&state_dir, demo, &rest[1..]).await,
-        "drop" => cmd_drop(&state_dir, demo, &rest[1..]).await,
         "inspect" => cmd_inspect(&state_dir, demo).await,
-        "stack" => cmd_stack(&state_dir, demo).await,
         "import" => cmd_import(&state_dir, &rest[1..]).await,
         "mcp" => cmd_mcp(&state_dir, demo).await,
+        "plugin" => cmd_plugin(&state_dir, demo, global_index.as_deref(), &rest[1..]).await,
         "skill" => {
             println!("{SKILL_TEXT}");
             Ok(())
@@ -289,6 +297,7 @@ fn print_json(value: &Value) -> Result<(), String> {
 /// everything else is a positional argument (unknown flags error).
 fn parse_index_flag(
     command: &str,
+    usage: &str,
     args: &[String],
 ) -> Result<(Option<PathBuf>, Vec<String>), String> {
     let mut index_path: Option<PathBuf> = None;
@@ -309,7 +318,7 @@ fn parse_index_flag(
             index_path = Some(PathBuf::from(value));
             index += 1;
         } else if arg.starts_with("--") {
-            return Err(format!("{command}: unknown flag '{arg}'\n{USAGE}"));
+            return Err(format!("{command}: unknown flag '{arg}'\n{usage}"));
         } else {
             positional.push(arg.clone());
             index += 1;
@@ -318,20 +327,172 @@ fn parse_index_flag(
     Ok((index_path, positional))
 }
 
-fn cmd_index(args: &[String], global_index: Option<&Path>) -> Result<(), String> {
-    let (index_path, positional) = parse_index_flag("index", args)?;
-    if !positional.is_empty() {
-        return Err(format!("index takes no positional arguments\n{USAGE}"));
-    }
-    let index_path = index_path.or_else(|| global_index.map(Path::to_path_buf));
-    let entries = dist::load_index(index_path.as_deref())?;
-    print!("{}", dist::format_index(&entries));
-    Ok(())
+/// A parsed `codemode plugin <subcommand>` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PluginCommand {
+    Help,
+    List {
+        available: bool,
+        index: Option<PathBuf>,
+    },
+    Install {
+        source: String,
+        index: Option<PathBuf>,
+    },
+    Remove {
+        name: String,
+    },
+    New {
+        dir: PathBuf,
+        slot: String,
+        name: Option<String>,
+    },
+    Check {
+        dir: PathBuf,
+    },
 }
 
-fn cmd_new(args: &[String]) -> Result<(), String> {
-    let (dir, slot, name_override) = parse_new_args(args)?;
-    let name = dist::scaffold_plugin(&dir, &slot, name_override.as_deref())?;
+/// Parse the arguments after `plugin`: a subcommand plus its own
+/// flags/positionals. No subcommand (or a help flag) is `Help`, which
+/// the caller prints as `PLUGIN_USAGE`.
+fn parse_plugin_args(args: &[String]) -> Result<PluginCommand, String> {
+    if args.is_empty() {
+        return Ok(PluginCommand::Help);
+    }
+    match args[0].as_str() {
+        "--help" | "-h" | "help" => Ok(PluginCommand::Help),
+        "list" => {
+            let (available, index) = parse_plugin_list_args(&args[1..])?;
+            Ok(PluginCommand::List { available, index })
+        }
+        "install" => {
+            let (index, positional) = parse_index_flag("plugin install", PLUGIN_USAGE, &args[1..])?;
+            if positional.len() != 1 {
+                return Err(format!(
+                    "plugin install requires exactly one source (local directory, github:owner/repo[/subpath][@ref], or index name)\n{PLUGIN_USAGE}"
+                ));
+            }
+            Ok(PluginCommand::Install {
+                source: positional[0].clone(),
+                index,
+            })
+        }
+        "remove" | "rm" => {
+            let name = parse_exactly_one_arg("plugin remove", &args[1..])?;
+            Ok(PluginCommand::Remove { name })
+        }
+        "new" => {
+            let (dir, slot, name) = parse_plugin_new_args(&args[1..])?;
+            Ok(PluginCommand::New { dir, slot, name })
+        }
+        "check" => {
+            let dir = parse_exactly_one_arg("plugin check", &args[1..])?;
+            Ok(PluginCommand::Check {
+                dir: PathBuf::from(dir),
+            })
+        }
+        other => Err(format!(
+            "unknown plugin subcommand '{other}'\n{PLUGIN_USAGE}"
+        )),
+    }
+}
+
+/// `plugin list` arguments: optional `--available` and
+/// `--index <path>` / `--index=<path>`, in any order; no positionals.
+fn parse_plugin_list_args(args: &[String]) -> Result<(bool, Option<PathBuf>), String> {
+    let mut available = false;
+    let mut index_path: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--available" {
+            available = true;
+            index += 1;
+        } else if arg == "--index" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "plugin list: --index requires a path".to_string())?;
+            index_path = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--index=") {
+            if value.is_empty() {
+                return Err("plugin list: --index requires a non-empty path".to_string());
+            }
+            index_path = Some(PathBuf::from(value));
+            index += 1;
+        } else if arg.starts_with("--") {
+            return Err(format!("plugin list: unknown flag '{arg}'\n{PLUGIN_USAGE}"));
+        } else {
+            return Err(format!(
+                "plugin list takes no positional arguments\n{PLUGIN_USAGE}"
+            ));
+        }
+    }
+    Ok((available, index_path))
+}
+
+/// Exactly one non-flag positional argument (a plugin name for
+/// `plugin remove`, a directory for `plugin check`).
+fn parse_exactly_one_arg(command: &str, args: &[String]) -> Result<String, String> {
+    if args.len() != 1 {
+        return Err(format!(
+            "{command} requires exactly one argument\n{PLUGIN_USAGE}"
+        ));
+    }
+    if args[0].starts_with("--") {
+        return Err(format!(
+            "{command}: unknown flag '{}'\n{PLUGIN_USAGE}",
+            args[0]
+        ));
+    }
+    Ok(args[0].clone())
+}
+
+async fn cmd_plugin(
+    state_dir: &Path,
+    demo: bool,
+    global_index: Option<&Path>,
+    args: &[String],
+) -> Result<(), String> {
+    let command = parse_plugin_args(args)?;
+    match command {
+        PluginCommand::Help => {
+            println!("{PLUGIN_USAGE}");
+            Ok(())
+        }
+        PluginCommand::List { available, index } => {
+            let index = index.or_else(|| global_index.map(Path::to_path_buf));
+            cmd_plugin_list(state_dir, demo, available, index).await
+        }
+        PluginCommand::Install { source, index } => {
+            let index = index.or_else(|| global_index.map(Path::to_path_buf));
+            cmd_plugin_install(state_dir, demo, &source, index).await
+        }
+        PluginCommand::Remove { name } => cmd_plugin_remove(state_dir, demo, &name).await,
+        PluginCommand::New { dir, slot, name } => cmd_plugin_new(&dir, &slot, name.as_deref()),
+        PluginCommand::Check { dir } => cmd_plugin_check(state_dir, demo, &dir).await,
+    }
+}
+
+async fn cmd_plugin_list(
+    state_dir: &Path,
+    demo: bool,
+    available: bool,
+    index_path: Option<PathBuf>,
+) -> Result<(), String> {
+    if available {
+        let entries = dist::load_index(index_path.as_deref())?;
+        print!("{}", dist::format_index(&entries));
+        Ok(())
+    } else {
+        let runtime = build(state_dir, demo).await?;
+        print_stack(&runtime);
+        Ok(())
+    }
+}
+
+fn cmd_plugin_new(dir: &Path, slot: &str, name_override: Option<&str>) -> Result<(), String> {
+    let name = dist::scaffold_plugin(dir, slot, name_override)?;
     println!("created plugin '{name}' in {}", dir.display());
     println!("  manifest: {}", dir.join("manifest.json").display());
     println!("  module:   {}", dir.join(format!("{slot}.js")).display());
@@ -339,13 +500,14 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
         "  test:     {}",
         dir.join("test").join("check.js").display()
     );
-    println!("next: codemode install {}", dir.display());
+    println!("next: codemode plugin install {}", dir.display());
     Ok(())
 }
 
-/// `new` arguments: one positional directory plus `--slot <slot>`
-/// (required) and optional `--name <slot>/<name>`, in any order.
-fn parse_new_args(args: &[String]) -> Result<(PathBuf, String, Option<String>), String> {
+/// `plugin new` arguments: one positional directory plus
+/// `--slot <slot>` (required) and optional `--name <slot>/<name>`,
+/// in any order.
+fn parse_plugin_new_args(args: &[String]) -> Result<(PathBuf, String, Option<String>), String> {
     let mut dir: Option<PathBuf> = None;
     let mut slot: Option<String> = None;
     let mut name_override: Option<String> = None;
@@ -355,56 +517,54 @@ fn parse_new_args(args: &[String]) -> Result<(PathBuf, String, Option<String>), 
         if arg == "--slot" {
             let value = args
                 .get(index + 1)
-                .ok_or_else(|| "new: --slot requires a slot".to_string())?;
+                .ok_or_else(|| "plugin new: --slot requires a slot".to_string())?;
             slot = Some(value.clone());
             index += 2;
         } else if let Some(value) = arg.strip_prefix("--slot=") {
             if value.is_empty() {
-                return Err("new: --slot requires a non-empty slot".to_string());
+                return Err("plugin new: --slot requires a non-empty slot".to_string());
             }
             slot = Some(value.to_string());
             index += 1;
         } else if arg == "--name" {
             let value = args
                 .get(index + 1)
-                .ok_or_else(|| "new: --name requires a plugin name".to_string())?;
+                .ok_or_else(|| "plugin new: --name requires a plugin name".to_string())?;
             name_override = Some(value.clone());
             index += 2;
         } else if let Some(value) = arg.strip_prefix("--name=") {
             if value.is_empty() {
-                return Err("new: --name requires a non-empty plugin name".to_string());
+                return Err("plugin new: --name requires a non-empty plugin name".to_string());
             }
             name_override = Some(value.to_string());
             index += 1;
         } else if arg.starts_with("--") {
-            return Err(format!("new: unknown flag '{arg}'\n{USAGE}"));
+            return Err(format!("plugin new: unknown flag '{arg}'\n{PLUGIN_USAGE}"));
         } else if dir.is_some() {
-            return Err(format!("new requires exactly one directory\n{USAGE}"));
+            return Err(format!(
+                "plugin new requires exactly one directory\n{PLUGIN_USAGE}"
+            ));
         } else {
             dir = Some(PathBuf::from(arg));
             index += 1;
         }
     }
-    let dir = dir.ok_or_else(|| format!("new requires a directory\n{USAGE}"))?;
-    let slot =
-        slot.ok_or_else(|| format!("new requires --slot <{}>\n{USAGE}", dist::SLOTS.join("|")))?;
+    let dir = dir.ok_or_else(|| format!("plugin new requires a directory\n{PLUGIN_USAGE}"))?;
+    let slot = slot.ok_or_else(|| {
+        format!(
+            "plugin new requires --slot <{}>\n{PLUGIN_USAGE}",
+            dist::SLOTS.join("|")
+        )
+    })?;
     Ok((dir, slot, name_override))
 }
 
-async fn cmd_install(
+async fn cmd_plugin_install(
     state_dir: &Path,
     demo: bool,
-    args: &[String],
-    global_index: Option<&Path>,
+    source: &str,
+    index_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let (index_path, positional) = parse_index_flag("install", args)?;
-    if positional.len() != 1 {
-        return Err(format!(
-            "install requires exactly one source (local directory, github:owner/repo[/subpath][@ref], or index name)\n{USAGE}"
-        ));
-    }
-    let index_path = index_path.or_else(|| global_index.map(Path::to_path_buf));
-    let source = &positional[0];
     let entries = dist::load_index(index_path.as_deref())?;
     let resolved = dist::resolve_plugin_source(source, &entries, index_path.as_deref())?;
     let runtime = build(state_dir, demo).await?;
@@ -412,7 +572,7 @@ async fn cmd_install(
     let name = plugin.name().clone();
     if runtime.stack().contains(&name) {
         return Err(format!(
-            "plugin '{name}' is already active; drop it before re-installing"
+            "plugin '{name}' is already active; remove it first with 'codemode plugin remove {name}'"
         ));
     }
     let (mode, slot) = if let Some(slot) = &plugin.manifest.replaces {
@@ -464,108 +624,55 @@ async fn cmd_install(
     Ok(())
 }
 
-async fn cmd_submit(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err(format!(
-            "submit requires exactly one plugin directory\n{USAGE}"
-        ));
-    }
+async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<(), String> {
     let runtime = build(state_dir, demo).await?;
-    let overlay = state::load_overlay_dir(Path::new(&args[0]))?;
-    let name = overlay.name().clone();
-    if runtime.stack().contains(&name) {
-        return Err(format!(
-            "plugin '{name}' is already active; drop it before re-submitting"
-        ));
-    }
-    let report = runtime.submit(overlay.clone()).await;
-    let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
-    if report.is_admitted() {
-        state::persist_overlay(state_dir, &overlay)?;
-        state::append_history(
-            state_dir,
-            json!({"event": "submit", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "admitted", "checks": checks}),
-        );
-        println!("plugin '{name}' admitted");
-        print!("{}", state::format_checks(&report));
-        Ok(())
+    let plugin = state::load_plugin_dir(dir)?;
+    let name = plugin.name().clone();
+    let (mode, slot) = if let Some(slot) = &plugin.manifest.replaces {
+        ("replaces", slot.as_str())
+    } else if let Some(slot) = &plugin.manifest.extends {
+        ("extends", slot.as_str())
     } else {
-        state::append_history(
-            state_dir,
-            json!({"event": "submit", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "rejected", "checks": checks}),
-        );
-        Err(format!(
-            "plugin '{name}' rejected:\n{}",
-            state::format_checks(&report)
-        ))
-    }
-}
-
-async fn cmd_activate(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err(format!(
-            "activate requires exactly one plugin name\n{USAGE}"
-        ));
-    }
-    let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
-    let runtime = build(state_dir, demo).await?;
-    if runtime.stack().contains(&name) {
-        return Err(format!("plugin '{name}' is already active"));
-    }
-    let overlay = state::load_persisted_overlay(state_dir, &name)?;
-    let report = runtime.submit(overlay).await;
+        ("extends", "?")
+    };
+    let requested: Vec<String> = plugin
+        .manifest
+        .required_capabilities
+        .iter()
+        .map(|grant| grant.effect.as_str().to_string())
+        .collect();
+    let badge = dist::capabilities_badge(&requested);
+    println!("plugin '{name}' ({mode} {slot}): requested capabilities: {badge}");
+    // Dry run: submit for admission only. Nothing is persisted
+    // (no plugin file, no stack write, no history) and nothing is
+    // activated, so `plugin list` is unchanged afterwards.
+    let report = runtime.submit(plugin).await;
+    let checks_text = state::format_checks(&report);
+    print!("{checks_text}");
     if !report.is_admitted() {
-        let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
-        state::append_history(
-            state_dir,
-            json!({
-                "event": "activate",
-                "plugin": name.as_str(), "overlay": name.as_str(),
-                "outcome": "rejected",
-                "checks": checks,
-            }),
-        );
         return Err(format!(
-            "plugin '{name}' was rejected on re-admission:\n{}",
-            state::format_checks(&report)
+            "plugin '{name}' rejected (requested capabilities: {badge})"
         ));
     }
-    let admitted = report
-        .into_admitted()
-        .ok_or_else(|| format!("re-admission of '{name}' produced no token"))?;
-    if let Err(error) = runtime.activate(admitted).await {
-        state::append_history(
-            state_dir,
-            json!({"event": "activate", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "load_failed", "error": error.to_string()}),
-        );
-        return Err(format!("activating plugin '{name}' failed: {error}"));
-    }
-    state::write_stack(state_dir, &runtime.stack())?;
-    state::append_history(
-        state_dir,
-        json!({"event": "activate", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "activated"}),
-    );
-    println!("activated '{name}'");
+    println!("plugin '{name}' admitted");
+    println!("plugin '{name}' passed check (not installed)");
     Ok(())
 }
 
-async fn cmd_drop(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    if args.len() != 1 {
-        return Err(format!("drop requires exactly one plugin name\n{USAGE}"));
-    }
-    let name = OverlayName::new(&args[0]).map_err(|error| error.to_string())?;
+async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Result<(), String> {
+    let name = OverlayName::new(name_arg).map_err(|error| error.to_string())?;
     let runtime = build(state_dir, demo).await?;
     // Fully qualified: `Arc<Runtime>` autoderefs to `Drop::drop`
     // before `Runtime::drop` in method resolution.
     Runtime::drop(&runtime, &name)
         .await
-        .map_err(|error| format!("dropping plugin '{name}' failed: {error}"))?;
+        .map_err(|error| format!("removing plugin '{name}' failed: {error}"))?;
     state::write_stack(state_dir, &runtime.stack())?;
     state::append_history(
         state_dir,
-        json!({"event": "drop", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "dropped"}),
+        json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
     );
-    println!("dropped '{name}'");
+    println!("removed '{name}'");
     Ok(())
 }
 
@@ -575,12 +682,6 @@ async fn cmd_inspect(state_dir: &Path, demo: bool) -> Result<(), String> {
         .inspect_json()
         .map_err(|error| format!("inspect failed: {error}"))?;
     println!("{text}");
-    Ok(())
-}
-
-async fn cmd_stack(state_dir: &Path, demo: bool) -> Result<(), String> {
-    let runtime = build(state_dir, demo).await?;
-    print_stack(&runtime);
     Ok(())
 }
 
@@ -669,10 +770,10 @@ mod tests {
         assert_eq!(index_path, None);
         assert_eq!(rest, strings(&["search", "kv"]));
         let (dir, demo, _, rest) =
-            extract_global_flags(&strings(&["stack", "--state-dir=/tmp/t"])).unwrap();
+            extract_global_flags(&strings(&["plugin", "list", "--state-dir=/tmp/t"])).unwrap();
         assert_eq!(dir, PathBuf::from("/tmp/t"));
         assert!(!demo);
-        assert_eq!(rest, strings(&["stack"]));
+        assert_eq!(rest, strings(&["plugin", "list"]));
         // `--demo` is recognized before or after the subcommand.
         let (_, demo, _, rest) = extract_global_flags(&strings(&[
             "--demo",
@@ -692,16 +793,65 @@ mod tests {
         let (_, _, index_path, rest) = extract_global_flags(&strings(&[
             "--index",
             "/tmp/i.json",
+            "plugin",
             "install",
             "policy/read-only",
         ]))
         .unwrap();
         assert_eq!(index_path, Some(PathBuf::from("/tmp/i.json")));
-        assert_eq!(rest, strings(&["install", "policy/read-only"]));
-        let (_, _, index_path, rest) =
-            extract_global_flags(&strings(&["index", "--index=/tmp/j.json"])).unwrap();
+        assert_eq!(rest, strings(&["plugin", "install", "policy/read-only"]));
+        let (_, _, index_path, rest) = extract_global_flags(&strings(&[
+            "plugin",
+            "list",
+            "--available",
+            "--index=/tmp/j.json",
+        ]))
+        .unwrap();
         assert_eq!(index_path, Some(PathBuf::from("/tmp/j.json")));
-        assert_eq!(rest, strings(&["index"]));
+        assert_eq!(rest, strings(&["plugin", "list", "--available"]));
+    }
+
+    #[test]
+    fn usage_lists_only_the_seven_top_level_commands() {
+        for command in [
+            "search <query>",
+            "execute <code>",
+            "import <path>",
+            "inspect",
+            "mcp",
+            "skill",
+            "plugin <subcommand>",
+        ] {
+            assert!(USAGE.contains(command), "USAGE missing {command}");
+        }
+        // The old flat plugin commands are gone from the top level.
+        for flat in [
+            "\n  index ",
+            "\n  install ",
+            "\n  new ",
+            "\n  submit ",
+            "\n  activate ",
+            "\n  drop ",
+            "\n  stack ",
+        ] {
+            assert!(!USAGE.contains(flat), "USAGE still lists flat {flat:?}");
+        }
+        assert!(!USAGE.to_lowercase().contains("overlay"));
+        // Plugin subcommands live in PLUGIN_USAGE, not the top level.
+        for subcommand in [
+            "list [--available]",
+            "install <source>",
+            "remove <name>",
+            "new <dir>",
+            "check <dir>",
+        ] {
+            assert!(
+                PLUGIN_USAGE.contains(subcommand),
+                "PLUGIN_USAGE missing {subcommand}"
+            );
+        }
+        assert!(PLUGIN_USAGE.contains("alias: rm"));
+        assert!(!PLUGIN_USAGE.to_lowercase().contains("overlay"));
     }
 
     #[test]
@@ -712,41 +862,148 @@ mod tests {
         assert!(SKILL_TEXT.contains("required_capabilities"));
         assert!(SKILL_TEXT.contains(r#""tests": ["test/check"]"#));
         assert!(SKILL_TEXT.contains(".js` stripped"));
-        assert!(SKILL_TEXT.contains("codemode install"));
-        assert!(SKILL_TEXT.contains("codemode new"));
-        assert!(SKILL_TEXT.contains("codemode index"));
+        assert!(SKILL_TEXT.contains("codemode plugin install"));
+        assert!(SKILL_TEXT.contains("codemode plugin new"));
+        assert!(SKILL_TEXT.contains("codemode plugin list --available"));
+        assert!(SKILL_TEXT.contains("codemode plugin check"));
+        assert!(SKILL_TEXT.contains("codemode plugin remove"));
+        assert!(SKILL_TEXT.contains("codemode plugin rm"));
+        assert!(!SKILL_TEXT.contains("codemode install"));
+        assert!(!SKILL_TEXT.contains("codemode new"));
+        assert!(!SKILL_TEXT.contains("codemode index"));
         assert!(!SKILL_TEXT.to_lowercase().contains("overlay"));
         assert!(!USAGE.to_lowercase().contains("overlay"));
     }
 
     #[test]
-    fn index_and_new_args_parse_flags_anywhere() {
+    fn plugin_args_parse_every_subcommand() {
+        assert_eq!(parse_plugin_args(&[]).unwrap(), PluginCommand::Help);
+        assert_eq!(
+            parse_plugin_args(&strings(&["--help"])).unwrap(),
+            PluginCommand::Help
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["help"])).unwrap(),
+            PluginCommand::Help
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["list"])).unwrap(),
+            PluginCommand::List {
+                available: false,
+                index: None
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["list", "--available"])).unwrap(),
+            PluginCommand::List {
+                available: true,
+                index: None
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["list", "--index", "/tmp/i.json", "--available"]))
+                .unwrap(),
+            PluginCommand::List {
+                available: true,
+                index: Some(PathBuf::from("/tmp/i.json"))
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&[
+                "install",
+                "policy/read-only",
+                "--index=/tmp/i.json"
+            ]))
+            .unwrap(),
+            PluginCommand::Install {
+                source: "policy/read-only".to_string(),
+                index: Some(PathBuf::from("/tmp/i.json"))
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["remove", "policy/read-only"])).unwrap(),
+            PluginCommand::Remove {
+                name: "policy/read-only".to_string()
+            }
+        );
+        // `rm` is an alias for `remove`.
+        assert_eq!(
+            parse_plugin_args(&strings(&["rm", "policy/read-only"])).unwrap(),
+            PluginCommand::Remove {
+                name: "policy/read-only".to_string()
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["new", "my-plugin", "--slot", "policy"])).unwrap(),
+            PluginCommand::New {
+                dir: PathBuf::from("my-plugin"),
+                slot: "policy".to_string(),
+                name: None
+            }
+        );
+        assert_eq!(
+            parse_plugin_args(&strings(&["check", "my-plugin"])).unwrap(),
+            PluginCommand::Check {
+                dir: PathBuf::from("my-plugin")
+            }
+        );
+        // Rejections: unknown subcommand, wrong arity, unknown flags.
+        assert!(parse_plugin_args(&strings(&["bogus"])).is_err());
+        assert!(parse_plugin_args(&strings(&["install"])).is_err());
+        assert!(parse_plugin_args(&strings(&["install", "a", "b"])).is_err());
+        assert!(parse_plugin_args(&strings(&["remove"])).is_err());
+        assert!(parse_plugin_args(&strings(&["remove", "a", "b"])).is_err());
+        assert!(parse_plugin_args(&strings(&["rm"])).is_err());
+        assert!(parse_plugin_args(&strings(&["check"])).is_err());
+        assert!(parse_plugin_args(&strings(&["check", "--bogus"])).is_err());
+        assert!(parse_plugin_args(&strings(&["list", "--bogus"])).is_err());
+        assert!(parse_plugin_args(&strings(&["list", "extra"])).is_err());
+        assert!(parse_plugin_args(&strings(&["new", "x"])).is_err());
+    }
+
+    #[test]
+    fn plugin_index_and_new_args_parse_flags_anywhere() {
         let (index_path, positional) = parse_index_flag(
-            "install",
+            "plugin install",
+            PLUGIN_USAGE,
             &strings(&["policy/read-only", "--index", "/tmp/i.json"]),
         )
         .unwrap();
         assert_eq!(index_path, Some(PathBuf::from("/tmp/i.json")));
         assert_eq!(positional, strings(&["policy/read-only"]));
-        let (index_path, positional) =
-            parse_index_flag("index", &strings(&["--index=/tmp/i.json"])).unwrap();
+        let (index_path, positional) = parse_index_flag(
+            "plugin list",
+            PLUGIN_USAGE,
+            &strings(&["--index=/tmp/i.json"]),
+        )
+        .unwrap();
         assert_eq!(index_path, Some(PathBuf::from("/tmp/i.json")));
         assert!(positional.is_empty());
-        assert!(parse_index_flag("index", &strings(&["--bogus"])).is_err());
-        assert!(parse_index_flag("index", &strings(&["--index"])).is_err());
+        assert!(parse_index_flag("plugin list", PLUGIN_USAGE, &strings(&["--bogus"])).is_err());
+        assert!(parse_index_flag("plugin list", PLUGIN_USAGE, &strings(&["--index"])).is_err());
+
+        let (available, index_path) =
+            parse_plugin_list_args(&strings(&["--available", "--index", "/tmp/i.json"])).unwrap();
+        assert!(available);
+        assert_eq!(index_path, Some(PathBuf::from("/tmp/i.json")));
+        let (available, _) = parse_plugin_list_args(&strings(&[])).unwrap();
+        assert!(!available);
+        assert!(parse_plugin_list_args(&strings(&["--index"])).is_err());
+        assert!(parse_plugin_list_args(&strings(&["positional"])).is_err());
 
         let (dir, slot, name) =
-            parse_new_args(&strings(&["my-plugin", "--slot", "policy"])).unwrap();
+            parse_plugin_new_args(&strings(&["my-plugin", "--slot", "policy"])).unwrap();
         assert_eq!(dir, PathBuf::from("my-plugin"));
         assert_eq!(slot, "policy");
         assert_eq!(name, None);
         let (dir, slot, name) =
-            parse_new_args(&strings(&["--slot=shape", "x", "--name", "shape/custom"])).unwrap();
+            parse_plugin_new_args(&strings(&["--slot=shape", "x", "--name", "shape/custom"]))
+                .unwrap();
         assert_eq!(dir, PathBuf::from("x"));
         assert_eq!(slot, "shape");
         assert_eq!(name.as_deref(), Some("shape/custom"));
-        assert!(parse_new_args(&strings(&["x"])).is_err());
-        assert!(parse_new_args(&strings(&["--slot", "policy"])).is_err());
-        assert!(parse_new_args(&strings(&["a", "b", "--slot", "policy"])).is_err());
+        assert!(parse_plugin_new_args(&strings(&["x"])).is_err());
+        assert!(parse_plugin_new_args(&strings(&["--slot", "policy"])).is_err());
+        assert!(parse_plugin_new_args(&strings(&["a", "b", "--slot", "policy"])).is_err());
     }
 }

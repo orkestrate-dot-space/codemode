@@ -204,7 +204,7 @@ pub fn load_persisted_overlay(state: &Path, name: &OverlayName) -> Result<Overla
     };
     let text = fs::read_to_string(&path).map_err(|_| {
         format!(
-            "unknown plugin '{name}': no persisted submission at {} (run submit or install first)",
+            "unknown plugin '{name}': no persisted submission at {} (run `codemode plugin install <dir>` first)",
             path.display()
         )
     })?;

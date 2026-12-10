@@ -21,11 +21,11 @@ use serde_json::{json, Value};
 use crate::base;
 
 /// The starter-plugin index embedded in the binary (repo-root
-/// `index.json`, `include_str!` so `codemode index` and name lookups
+/// `index.json`, `include_str!` so `codemode plugin list --available` and name lookups
 /// work offline from any working directory).
 pub const EMBEDDED_INDEX_TEXT: &str = include_str!("../index.json");
 
-/// Slots a new plugin may target with `codemode new`.
+/// Slots a new plugin may target with `codemode plugin new`.
 pub const SLOTS: [&str; 4] = ["discover", "execute", "policy", "shape"];
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -122,7 +122,7 @@ pub fn capabilities_badge(capabilities: &[String]) -> String {
     }
 }
 
-/// Render the index listing printed by `codemode index`: one line per
+/// Render the index listing printed by `codemode plugin list --available`: one line per
 /// plugin with name, slot, mode, capabilities badge, and description.
 pub fn format_index(entries: &[IndexEntry]) -> String {
     if entries.is_empty() {
@@ -465,11 +465,11 @@ pub fn resolve_plugin_source(
     }
     Err(format!(
         "unknown plugin source '{source}': not a local directory, a github: source, \
-         or a name in the index (run `codemode index`)"
+         or a name in the index (run `codemode plugin list --available`)"
     ))
 }
 
-// -- Scaffolding (`codemode new`) ------------------------------------------------
+// -- Scaffolding (`codemode plugin new`) ------------------------------------------
 
 /// Whether `slot` is one of the four base slots.
 pub fn is_valid_slot(slot: &str) -> bool {
@@ -641,13 +641,13 @@ mod tests {
     #[test]
     fn github_source_parses_owner_repo_subpath_and_ref() {
         let parsed = parse_github_source(
-            "github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.1",
+            "github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.2",
         )
         .unwrap();
         assert_eq!(parsed.owner, "orkestrate-dot-space");
         assert_eq!(parsed.repo, "codemode");
         assert_eq!(parsed.subpath, "plugins/policy/read-only");
-        assert_eq!(parsed.git_ref.as_deref(), Some("v0.3.1"));
+        assert_eq!(parsed.git_ref.as_deref(), Some("v0.3.2"));
 
         let parsed = parse_github_source("github:owner/repo").unwrap();
         assert_eq!(parsed.owner, "owner");

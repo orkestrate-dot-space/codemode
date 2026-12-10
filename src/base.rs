@@ -249,7 +249,7 @@ pub fn build_base() -> Result<Base, String> {
 
     Base::new_named(
         "codemode",
-        Version::new(0, 3, 1),
+        Version::new(0, 3, 2),
         vec![discover_slot, execute_slot, policy_slot, shape_slot],
     )
     .map_err(|error| error.to_string())

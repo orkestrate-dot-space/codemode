@@ -1,5 +1,6 @@
-//! Distribution tests: `codemode index`, `new`, `install`, and
-//! `drop` over the compiled binary — the embedded/custom index, slot
+//! Distribution tests: `codemode plugin list --available`, `plugin new`,
+//! `plugin install`, `plugin check`, and `plugin remove` over the compiled
+//! binary — the embedded/custom index, slot
 //! scaffolding that passes admission on attempt #1, clean rejection
 //! of a capability-escalating plugin, and a local-git install through
 //! the `github:` clone path with no network.
@@ -86,9 +87,9 @@ fn run_cli_env(
     }
 }
 
-fn stack_text(state_dir: &Path) -> String {
-    let out = run_cli(state_dir, &["stack"]);
-    assert!(out.success, "stack failed: {}", out.combined());
+fn plugin_list_text(state_dir: &Path) -> String {
+    let out = run_cli(state_dir, &["plugin", "list"]);
+    assert!(out.success, "plugin list failed: {}", out.combined());
     out.stdout.trim().to_string()
 }
 
@@ -140,12 +141,16 @@ fn index_lists_all_five_starter_plugins_with_capabilities() {
     let state = scratch.path().join("state");
 
     // Embedded index (no --index).
-    let listed = run_cli(&state, &["index"]);
-    assert!(listed.success, "index failed: {}", listed.combined());
+    let listed = run_cli(&state, &["plugin", "list", "--available"]);
+    assert!(
+        listed.success,
+        "plugin list --available failed: {}",
+        listed.combined()
+    );
     for (name, slot, mode, badge) in STARTERS {
         assert!(
             listed.stdout.contains(name),
-            "index missing {name}:\n{}",
+            "plugin list --available missing {name}:\n{}",
             listed.stdout
         );
         let line = listed
@@ -162,16 +167,25 @@ fn index_lists_all_five_starter_plugins_with_capabilities() {
     }
     assert!(
         !listed.stdout.to_lowercase().contains("overlay"),
-        "public index copy says Plugin, not the internal term:\n{}",
+        "public plugin list copy says Plugin, not the internal term:\n{}",
         listed.stdout
     );
 
     // The same listing via an explicit --index file.
     let index_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("index.json");
-    let listed = run_cli(&state, &["index", "--index", index_path.to_str().unwrap()]);
+    let listed = run_cli(
+        &state,
+        &[
+            "plugin",
+            "list",
+            "--available",
+            "--index",
+            index_path.to_str().unwrap(),
+        ],
+    );
     assert!(
         listed.success,
-        "index --index failed: {}",
+        "plugin list --available --index failed: {}",
         listed.combined()
     );
     for (name, _, _, _) in STARTERS {
@@ -234,12 +248,15 @@ fn index_lists_all_five_starter_plugins_with_capabilities() {
 }
 
 #[test]
-fn new_policy_plugin_installs_activates_and_drops() {
+fn new_policy_plugin_installs_activates_and_removes() {
     let scratch = TempDir::new("new-policy");
     let state = scratch.path().join("state");
     let dir = scratch.path().join("my-policy");
 
-    let created = run_cli(&state, &["new", dir.to_str().unwrap(), "--slot", "policy"]);
+    let created = run_cli(
+        &state,
+        &["plugin", "new", dir.to_str().unwrap(), "--slot", "policy"],
+    );
     assert!(created.success, "new failed: {}", created.combined());
     assert!(
         created.stdout.contains("policy/my-policy"),
@@ -265,7 +282,7 @@ fn new_policy_plugin_installs_activates_and_drops() {
     assert_eq!(manifest["output_schema"], output_schema);
     assert_eq!(manifest["tests"], json!(["test/check"]));
 
-    let installed = run_cli(&state, &["install", dir.to_str().unwrap()]);
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
     assert!(
         installed.success,
         "install of scaffolded plugin failed on attempt #1: {}",
@@ -293,11 +310,15 @@ fn new_policy_plugin_installs_activates_and_drops() {
         "install activates: {}",
         installed.stdout
     );
-    assert_eq!(stack_text(&state), "policy/my-policy");
+    assert_eq!(plugin_list_text(&state), "policy/my-policy");
 
-    let dropped = run_cli(&state, &["drop", "policy/my-policy"]);
-    assert!(dropped.success, "drop failed: {}", dropped.combined());
-    assert_eq!(stack_text(&state), "(base only)");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/my-policy"]);
+    assert!(
+        removed.success,
+        "plugin remove failed: {}",
+        removed.combined()
+    );
+    assert_eq!(plugin_list_text(&state), "(base only)");
 }
 
 #[test]
@@ -307,7 +328,10 @@ fn new_scaffolds_install_for_every_slot() {
         let state = scratch.path().join("state");
         let dir = scratch.path().join(format!("my-{slot}"));
 
-        let created = run_cli(&state, &["new", dir.to_str().unwrap(), "--slot", slot]);
+        let created = run_cli(
+            &state,
+            &["plugin", "new", dir.to_str().unwrap(), "--slot", slot],
+        );
         assert!(
             created.success,
             "new --slot {slot} failed: {}",
@@ -322,21 +346,21 @@ fn new_scaffolds_install_for_every_slot() {
         assert_eq!(manifest["output_schema"], output_schema, "{slot} output");
         assert_eq!(manifest["tests"], json!(["test/check"]));
 
-        let installed = run_cli(&state, &["install", dir.to_str().unwrap()]);
+        let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
         assert!(
             installed.success,
             "install --slot {slot} scaffold failed on attempt #1: {}",
             installed.combined()
         );
-        assert_eq!(stack_text(&state), format!("{slot}/my-{slot}"));
+        assert_eq!(plugin_list_text(&state), format!("{slot}/my-{slot}"));
 
-        let dropped = run_cli(&state, &["drop", &format!("{slot}/my-{slot}")]);
+        let removed = run_cli(&state, &["plugin", "remove", &format!("{slot}/my-{slot}")]);
         assert!(
-            dropped.success,
-            "drop {slot} failed: {}",
-            dropped.combined()
+            removed.success,
+            "plugin remove {slot} failed: {}",
+            removed.combined()
         );
-        assert_eq!(stack_text(&state), "(base only)");
+        assert_eq!(plugin_list_text(&state), "(base only)");
     }
 }
 
@@ -366,7 +390,7 @@ fn install_shape_plugin_requesting_call_is_rejected_and_not_activated() {
     )
     .unwrap();
 
-    let rejected = run_cli(&state, &["install", dir.to_str().unwrap()]);
+    let rejected = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
     assert!(!rejected.success, "shape plugin demanding call admitted");
     let combined = rejected.combined();
     assert!(
@@ -382,7 +406,7 @@ fn install_shape_plugin_requesting_call_is_rejected_and_not_activated() {
         combined.contains("requires effect 'call'") && combined.contains("not granted"),
         "reason names the ungranted effect: {combined}"
     );
-    assert_eq!(stack_text(&state), "(base only)", "nothing activated");
+    assert_eq!(plugin_list_text(&state), "(base only)", "nothing activated");
 }
 
 #[test]
@@ -393,7 +417,7 @@ fn install_by_index_name_offline_embedded_and_via_index_file() {
     let state = scratch.path().join("state");
     let installed = run_cli_env(
         &state,
-        &["install", "policy/read-only"],
+        &["plugin", "install", "policy/read-only"],
         &[],
         Some(scratch.path()),
     );
@@ -402,10 +426,10 @@ fn install_by_index_name_offline_embedded_and_via_index_file() {
         "embedded-index install from scratch cwd failed: {}",
         installed.combined()
     );
-    assert_eq!(stack_text(&state), "policy/read-only");
-    let dropped = run_cli(&state, &["drop", "policy/read-only"]);
-    assert!(dropped.success, "{}", dropped.combined());
-    assert_eq!(stack_text(&state), "(base only)");
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(removed.success, "{}", removed.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
 
     // Via --index <repo>/index.json: relative sources resolve
     // against the index file's directory.
@@ -414,6 +438,7 @@ fn install_by_index_name_offline_embedded_and_via_index_file() {
     let installed = run_cli_env(
         &state2,
         &[
+            "plugin",
             "install",
             "shape/truncate-8kb",
             "--index",
@@ -427,25 +452,25 @@ fn install_by_index_name_offline_embedded_and_via_index_file() {
         "--index install from scratch cwd failed: {}",
         installed.combined()
     );
-    assert_eq!(stack_text(&state2), "shape/truncate-8kb");
+    assert_eq!(plugin_list_text(&state2), "shape/truncate-8kb");
 
     // An unknown short name is refused cleanly, activating nothing.
     let state3 = scratch.path().join("state3");
-    let unknown = run_cli(&state3, &["install", "no-such-plugin"]);
+    let unknown = run_cli(&state3, &["plugin", "install", "no-such-plugin"]);
     assert!(!unknown.success, "unknown plugin installed");
     assert!(
         unknown.combined().contains("unknown plugin source"),
         "reason: {}",
         unknown.combined()
     );
-    assert_eq!(stack_text(&state3), "(base only)");
+    assert_eq!(plugin_list_text(&state3), "(base only)");
 }
 
 #[test]
 fn persisted_plugin_in_legacy_state_dir_still_re_admits() {
     let scratch = TempDir::new("legacy-state");
     let state = scratch.path().join("state");
-    let installed = run_cli(&state, &["install", "policy/read-only"]);
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
     assert!(installed.success, "{}", installed.combined());
     // Simulate a pre-v0.3.1 state dir: the persisted submission lives
     // under overlays/ instead of plugins/.
@@ -454,10 +479,10 @@ fn persisted_plugin_in_legacy_state_dir_still_re_admits() {
     fs::create_dir_all(&legacy_dir).unwrap();
     fs::rename(&current, legacy_dir.join("read-only.json")).unwrap();
     // A fresh process re-admits from the legacy location.
-    assert_eq!(stack_text(&state), "policy/read-only");
-    let dropped = run_cli(&state, &["drop", "policy/read-only"]);
-    assert!(dropped.success, "{}", dropped.combined());
-    assert_eq!(stack_text(&state), "(base only)");
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(removed.success, "{}", removed.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
 }
 
 fn run_git(args: &[&str], what: &str) {
@@ -521,7 +546,11 @@ fn install_from_local_git_repo_via_github_clone_path_without_network() {
     let base_url = format!("file://{}", remotes.display());
     let installed = run_cli_env(
         &state,
-        &["install", "github:testowner/testrepo/gitplug@vdist1"],
+        &[
+            "plugin",
+            "install",
+            "github:testowner/testrepo/gitplug@vdist1",
+        ],
         &[("CODEMODE_GITHUB_BASE", &base_url)],
         None,
     );
@@ -535,13 +564,162 @@ fn install_from_local_git_repo_via_github_clone_path_without_network() {
         "{}",
         installed.stdout
     );
-    assert_eq!(stack_text(&state), "policy/gitplug");
+    assert_eq!(plugin_list_text(&state), "policy/gitplug");
 
-    let dropped = run_cli(&state, &["drop", "policy/gitplug"]);
-    assert!(dropped.success, "{}", dropped.combined());
-    assert_eq!(stack_text(&state), "(base only)");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/gitplug"]);
+    assert!(removed.success, "{}", removed.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
 
     let after = temp_install_dirs();
     let leaked: Vec<&String> = after.difference(&before).collect();
     assert!(leaked.is_empty(), "temp clone dirs leaked: {leaked:?}");
+}
+
+#[test]
+fn plugin_check_is_a_dry_run_and_does_not_change_plugin_list() {
+    let scratch = TempDir::new("plugin-check");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("my-check-policy");
+
+    let created = run_cli(
+        &state,
+        &["plugin", "new", dir.to_str().unwrap(), "--slot", "policy"],
+    );
+    assert!(created.success, "{}", created.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    let checked = run_cli(&state, &["plugin", "check", dir.to_str().unwrap()]);
+    assert!(
+        checked.success,
+        "plugin check failed: {}",
+        checked.combined()
+    );
+    assert!(
+        checked.stdout.contains("requested capabilities: call"),
+        "check prints requested capabilities: {}",
+        checked.stdout
+    );
+    for check in [
+        "schema: pass",
+        "capability: pass",
+        "budget: pass",
+        "tests: pass",
+    ] {
+        assert!(
+            checked.stdout.contains(check),
+            "check report missing {check}:\n{}",
+            checked.stdout
+        );
+    }
+    assert!(
+        checked.stdout.contains("not installed"),
+        "check says it did not install: {}",
+        checked.stdout
+    );
+    // Dry run: the active list is unchanged and nothing was persisted.
+    assert_eq!(plugin_list_text(&state), "(base only)");
+    assert!(
+        !state
+            .join("plugins")
+            .join("policy")
+            .join("my-check-policy.json")
+            .exists(),
+        "plugin check must not persist the plugin"
+    );
+
+    // A rejected plugin also fails check without changing the list.
+    let bad_dir = scratch.path().join("shape-needs-call");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let manifest = json!({
+        "name": "shape/needs-call",
+        "version": "0.1.0",
+        "replaces": "shape",
+        "required_capabilities": [{"effect": "call", "constraint": null}],
+        "input_schema": base::script_result_schema(),
+        "output_schema": base::script_result_schema(),
+        "tests": []
+    });
+    fs::write(
+        bad_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bad_dir.join("shape.js"),
+        "export default function main(input, effects) { return input; }\n",
+    )
+    .unwrap();
+    let rejected = run_cli(&state, &["plugin", "check", bad_dir.to_str().unwrap()]);
+    assert!(
+        !rejected.success,
+        "plugin check admitted a shape/call plugin"
+    );
+    assert!(
+        rejected.combined().contains("capability: FAIL"),
+        "check report names the failing check:\n{}",
+        rejected.combined()
+    );
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    // The checked plugin can still be installed afterwards: check
+    // neither persisted nor activated it.
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(
+        installed.success,
+        "install after check failed: {}",
+        installed.combined()
+    );
+    assert_eq!(plugin_list_text(&state), "policy/my-check-policy");
+}
+
+#[test]
+fn plugin_rm_alias_removes_an_active_plugin() {
+    let scratch = TempDir::new("plugin-rm");
+    let state = scratch.path().join("state");
+
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+
+    let removed = run_cli(&state, &["plugin", "rm", "policy/read-only"]);
+    assert!(removed.success, "plugin rm failed: {}", removed.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    // The long form removes it too.
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(removed.success, "{}", removed.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
+}
+
+#[test]
+fn plugin_help_prints_plugin_usage_and_top_level_help_is_clean() {
+    let scratch = TempDir::new("plugin-help");
+    let state = scratch.path().join("state");
+
+    for args in [&["plugin"][..], &["plugin", "--help"][..]] {
+        let out = run_cli(&state, args);
+        assert!(out.success, "plugin help failed: {}", out.combined());
+        for subcommand in ["list", "install", "remove", "new", "check"] {
+            assert!(
+                out.stdout.contains(subcommand),
+                "plugin usage missing {subcommand}:\n{}",
+                out.stdout
+            );
+        }
+    }
+
+    // Top-level --help lists only the seven commands (no flat plugin verbs).
+    let top = run_cli(&state, &["--help"]);
+    assert!(top.success, "{}", top.combined());
+    for flat in ["\n  index ", "\n  install ", "\n  stack ", "\n  submit "] {
+        assert!(
+            !top.stdout.contains(flat),
+            "top-level help still lists flat command {flat:?}:\n{}",
+            top.stdout
+        );
+    }
+    assert!(top.stdout.contains("plugin <subcommand>"));
 }

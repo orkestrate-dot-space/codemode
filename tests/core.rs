@@ -449,9 +449,9 @@ fn cli_search_and_execute() {
         "rejected: {rejected}"
     );
 
-    let stack = run_cli(&state_dir, &["stack"]);
-    assert!(stack.success, "stack failed: {}", stack.stderr);
-    assert_eq!(stack.stdout.trim(), "(base only)");
+    let listed = run_cli(&state_dir, &["plugin", "list"]);
+    assert!(listed.success, "plugin list failed: {}", listed.stderr);
+    assert_eq!(listed.stdout.trim(), "(base only)");
 }
 
 // -- MCP stdio round-trip (sync: drives the compiled binary) ------------------

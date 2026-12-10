@@ -75,16 +75,22 @@ prints the command list.
 |---|---|
 | `search <query>` | Search tool name/description by substring (empty query = all tools). Prints `{tools: [...]}` JSON. |
 | `execute <code> [--lang js]` | Run JavaScript in the sandbox. Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
-| `index [--index <path>]` | List starter plugins from the index: name, slot, mode, capabilities badge (`none` / `catalog` / `call`), and description. `--index` reads a custom index file instead of the embedded one. |
-| `install <source> [--index <path>]` | Install a plugin from a local directory, a `github:owner/repo[/subpath][@ref]` source, or a short index name. Prints the requested capabilities and the four admission checks; activates only if admitted (non-zero exit on rejection). |
-| `new <dir> --slot <slot>` | Scaffold a plugin directory (`manifest.json` with the slot's exact schemas, a `<slot>.js` pass-through, and a passing `test/check.js`). Slot is one of `discover|execute|policy|shape`. |
-| `submit <dir>` | (advanced) Admit a plugin directory without activating it. Prints admitted/rejected plus every check; exits non-zero on rejection. |
-| `activate <name>` | (advanced) Activate a previously submitted plugin. |
-| `drop <name>` | Drop an active plugin; previous definitions return (effects already performed are not undone). |
-| `stack` | List active plugins in activation order (`(base only)` when empty). |
 | `import <path>` | Import downstream stdio MCP servers from a client config into `<state-dir>/servers.json` (see "Downstream stdio MCP servers" below). |
 | `inspect` | Print the runtime snapshot JSON: active plugins, every slot with its grants and layer chain, and admission history. |
 | `mcp` | Run the stdio JSON-RPC MCP server (next-but-one section). |
+| `skill` | Print a compact agent cheat-sheet for using and extending codemode. |
+| `plugin <subcommand>` | Manage plugins (next table; `codemode plugin --help` prints the same). |
+
+Plugin subcommands:
+
+| Subcommand | What it does |
+|---|---|
+| `plugin list` | List active plugins, one per line (`(base only)` when empty). |
+| `plugin list --available [--index <path>]` | List starter plugins from the index: name, slot, mode, capabilities badge (`none` / `catalog` / `call`), and description. `--index` reads a custom index file instead of the embedded one. |
+| `plugin install <source> [--index <path>]` | Install a plugin from a local directory, a `github:owner/repo[/subpath][@ref]` source, or a short index name. Prints the requested capabilities and the four admission checks; activates only if admitted (non-zero exit on rejection). |
+| `plugin remove <name>` (alias `plugin rm <name>`) | Remove an active plugin; previous definitions return (effects already performed are not undone). |
+| `plugin new <dir> --slot <slot>` | Scaffold a plugin directory (`manifest.json` with the slot's exact schemas, a `<slot>.js` pass-through, and a passing `test/check.js`). Slot is one of `discover|execute|policy|shape`. |
+| `plugin check <dir>` | Dry-run admission for a plugin directory: prints the four checks (schema, capability, budget, declared tests) and exits 0 on pass / non-zero on rejection, without persisting or activating anything. |
 
 The ScriptResult envelope every `execute` returns has exactly these
 keys: `{ok, value, logs, error, stats: {duration_ms, tool_calls}}`.
@@ -261,19 +267,19 @@ stdio servers only (v0.1).
   stack.json                 active plugin names, in activation order
   plugins/<name>.json       persisted submissions (name mirrored as a path)
   servers.json               imported downstream stdio servers (placeholders unexpanded)
-  history.jsonl              submit/activate/drop events, including rejections
+  history.jsonl              install/remove events, including rejections
 ```
 
 **Every** CLI or MCP startup rebuilds the runtime from the fixed base
 and re-admits each persisted active plugin through the normal
-`submit` + `activate` path before doing anything else. Nothing is
+admission path before doing anything else. Nothing is
 trusted from disk: if someone tampers with a persisted plugin, the
 next startup refuses to run and prints the failing admission check.
 There is deliberately no force flag — restore the file, remove the
-plugin (`drop` needs a working startup, so edit `stack.json`), or
+plugin (`plugin remove` needs a working startup, so edit `stack.json`), or
 delete the state dir.
 
-## Distribution: `index`, `install`, and `new`
+## Distribution: `plugin list --available`, `plugin install`, `plugin new`, and `plugin check`
 
 Plugins ship as directories (`manifest.json` + `.js` modules). The
 repo-root [`index.json`](index.json) — embedded in the binary, so it
@@ -282,17 +288,19 @@ version, slot, mode (`replaces`/`extends`), capabilities, description,
 and source (`plugins/<path>`):
 
 ```sh
-$BIN index
+$BIN plugin list --available
 # discover/ts-compact  slot: discover  mode: replaces  capabilities: catalog  ...
 # policy/read-only     slot: policy    mode: extends   capabilities: call     ...
 # shape/truncate-8kb   slot: shape     mode: extends   capabilities: none     ...
 
-$BIN install policy/read-only     # by short index name
-$BIN install plugins/policy/read-only   # by local directory
-$BIN install github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.1
+$BIN plugin install policy/read-only     # by short index name
+$BIN plugin install plugins/policy/read-only   # by local directory
+$BIN plugin install github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.2
+$BIN plugin list                # active plugins, one per line
+$BIN plugin check plugins/policy/read-only   # dry-run admission; installs nothing
 ```
 
-`install` resolves its source in order: a local directory (an existing
+`plugin install` resolves its source in order: a local directory (an existing
 path, or one starting with `.`/`/`), a
 `github:owner/repo[/subpath][@ref]` source (cloned with
 `git clone --depth 1 [--branch <ref>]` into a temp directory, which is
@@ -303,22 +311,23 @@ embedded index, a relative starter source is found under
 `plugins/<path>` in the current directory (or the build-time repo
 root); if no local copy exists it is fetched as
 `github:orkestrate-dot-space/codemode/<source>@v<running version>`.
-Either way, `install` then runs Clay admission (`submit`), prints the
+Either way, `plugin install` then runs Clay admission, prints the
 plugin's requested capabilities and the four admission checks
 (schema, capability, budget, tests), and activates the plugin **only
-if admitted** — a rejection exits non-zero and leaves the active stack
-unchanged. `submit`/`activate` remain available as the advanced,
-two-step form of the same gate.
+if admitted** — a rejection exits non-zero and leaves the active list
+unchanged. `plugin check <dir>` runs the same admission checks as a
+dry run against a local directory, without persisting or activating.
 
 Scaffold a new plugin instead of hand-writing its manifest:
 
 ```sh
-$BIN new my-policy --slot policy   # creates my-policy/{manifest.json,policy.js,test/check.js}
-$BIN install my-policy             # passes admission on the first try
-$BIN drop policy/my-policy
+$BIN plugin new my-policy --slot policy   # creates my-policy/{manifest.json,policy.js,test/check.js}
+$BIN plugin check my-policy               # dry-run admission first (optional)
+$BIN plugin install my-policy             # passes admission on the first try
+$BIN plugin remove policy/my-policy       # alias: plugin rm policy/my-policy
 ```
 
-`new` pre-fills the manifest with the target slot's exact
+`plugin new` pre-fills the manifest with the target slot's exact
 input/output schemas (from [`src/base.rs`](src/base.rs)), `extends:
 <slot>`, and that slot's own capabilities (`catalog` for `discover`,
 `run_script` for `execute`, `call` for `policy`, none for `shape`),
@@ -332,7 +341,7 @@ A **plugin** is a directory with a `manifest.json` and one `.js` file
 per module (found recursively; the module id is the path relative to
 the directory without `.js` — `policy.js` → `policy`,
 `test/check.js` → `test/check`). Plugins compose in explicit activation
-order on top of the immutable base; dropping one restores the previous
+order on top of the immutable base; removing one restores the previous
 definitions (effects already performed stand). No Rust changes are ever
 needed: new behavior is new JavaScript, admitted like the starters.
 
@@ -413,13 +422,13 @@ sub-slot must instead name an existing parent slot (base or previously
 declared) and request an exact subset of the parent's grants within the
 parent's budget ceiling; anything else is capability escalation and is
 rejected. Later plugins may `replaces`/`extends` a declared slot like
-any base slot, `Runtime::invoke` can serve it directly, and dropping the
+any base slot, `Runtime::invoke` can serve it directly, and removing the
 declaring plugin removes it (blocked while a dependent plugin is
-active — drop the dependent first).
+active — remove the dependent first).
 
 ### Declared tests
 
-Each `tests` entry names a module the plugin ships. At `submit`,
+Each `tests` entry names a module the plugin ships. At admission,
 Clay composes a throwaway stack (base + active plugins + this one),
 loads it, and invokes each test with `null` input and **mock effects**
 (real handlers stubbed to return `null`, so no host tool runs during
@@ -433,17 +442,17 @@ objects where the module calls `effects.*` directly (see
 
 ```sh
 BIN="./target/debug/codemode --demo"
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/discover/ts-compact
-$BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
-$BIN --state-dir /tmp/clay-codemode-smoke stack      # discover/ts-compact
-$BIN --state-dir /tmp/clay-codemode-smoke inspect    # slots, grants, layer chains
-$BIN --state-dir /tmp/clay-codemode-smoke drop discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke plugin list    # discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke inspect        # slots, grants, layer chains
+$BIN --state-dir /tmp/clay-codemode-smoke plugin remove discover/ts-compact
 ```
 
-`submit` only admits (and persists an admitted plugin); activation is
-a separate transactional hot-swap — a failed load leaves the previous
-generation serving. `activate` re-admits in its own process first, and
-re-submitting an active name is refused (drop it first).
+`plugin install` admits, persists, and activates in one step (a failed
+load leaves the previous generation serving); installing an
+already-active name is refused (remove it first with
+`plugin remove`). `plugin check <dir>` runs the same admission checks
+without persisting or activating anything.
 
 ## The five starter plugins
 
@@ -451,7 +460,7 @@ All five live under [`plugins/`](plugins/) and are exercised end to
 end by `tests/closed_loop.rs`. Activation order below is the order
 their stack effects compose in. Snippets reuse
 `BIN="./target/debug/codemode --demo"` from the Lifecycle section
-above.
+above (`plugin install` below is the one-step admit + activate).
 
 ### 1. `discover/ts-compact` — TypeScript-style search results
 
@@ -462,8 +471,7 @@ to `{tools: [descriptor]}`, so the signature lives in each descriptor's
 marker:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/discover/ts-compact
-$BIN --state-dir /tmp/clay-codemode-smoke activate discover/ts-compact
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/discover/ts-compact
 $BIN --state-dir /tmp/clay-codemode-smoke search math
 # description: "tools.call(\"math_add\", args: { a: number; b: number }): Promise<unknown>; // Add two numbers: {a, b} -> {result} (read-only)"
 # (Downstream MCP tools render as `mcp.<server>.<tool>(args: ...): Promise<unknown>;`)
@@ -480,12 +488,11 @@ Tools matching `delete_*`, `write_*`, `put_*`, or `kv_put` are rejected
 before they can reach the `call` effect, with a self-correcting error:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/policy/read-only
-$BIN --state-dir /tmp/clay-codemode-smoke activate policy/read-only
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/policy/read-only
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("delete_item", {key: "victim"});'
 # error contains: policy/read-only: tool 'delete_item' is mutating and blocked
 #   in read-only mode ... Use a read-only tool instead (kv_get, math_add,
-#   flaky_ping, echo_secret), or remove this plugin with: drop policy/read-only
+#   flaky_ping, echo_secret), or remove this plugin with: codemode plugin remove policy/read-only
 ```
 
 ### 3. `policy/retry-idempotent` — retry transient failures
@@ -499,8 +506,7 @@ from layers below are not transient-shaped and mutating tools are not
 idempotent, so neither is retried:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/policy/retry-idempotent
-$BIN --state-dir /tmp/clay-codemode-smoke activate policy/retry-idempotent
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/policy/retry-idempotent
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("flaky_ping", {});'
 # {"ok":true,...,"value":{"pong":true,"attempts":2}}   (first attempt failed, retry succeeded)
 ```
@@ -516,8 +522,7 @@ strings over 8192 characters are truncated with a
 `[truncated by shape/truncate-8kb: N chars -> 8192 chars]` marker:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/shape/truncate-8kb
-$BIN --state-dir /tmp/clay-codemode-smoke activate shape/truncate-8kb
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/shape/truncate-8kb
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'return await tools.call("echo_secret", {text: "sk-abcdefghijklmnop"});'
 # {"ok":true,...,"value":{"text":"sk-[REDACTED]"}}
 ```
@@ -532,8 +537,7 @@ extended `execute` module calls `lint` via `clay:slot/lint` **before**
 up the guest isolate:
 
 ```sh
-$BIN --state-dir /tmp/clay-codemode-smoke submit plugins/lint/no-while-true
-$BIN --state-dir /tmp/clay-codemode-smoke activate lint/no-while-true
+$BIN --state-dir /tmp/clay-codemode-smoke plugin install plugins/lint/no-while-true
 $BIN --state-dir /tmp/clay-codemode-smoke execute 'while (true) {}'
 # {"error":"lint/no-while-true: infinite loop 'while (true)' is not allowed; ... (the script was not run)",
 #  "ok":false,"stats":{"duration_ms":0,"tool_calls":0},"value":null}
@@ -543,7 +547,7 @@ Contrast the base behavior without this plugin: the same script runs
 for ~2s and returns a `wall-time limit (2s) exceeded` error with
 `duration_ms ≈ 2000`. `inspect` shows the `lint` slot (`grants: []`,
 `declared_by: "lint/no-while-true"`, one `declared` layer) only while
-this plugin is active; dropping it removes the slot.
+this plugin is active; removing it removes the slot.
 
 ## Limitations (by design)
 
@@ -574,15 +578,18 @@ their imported stdio server's tools.
 
 `tests/closed_loop.rs` drives the compiled binary through separate OS
 processes: base search/execute (flaky failure, allowed delete,
-wall-time spin) → activate each starter in order and assert its new
-behavior → negative admission (a `shape` plugin demanding `call`, a
-declared sub-slot with escalated grants under `parent_slot: null`;
-rejected, stack unchanged, recorded in `history.jsonl` and in a live
-runtime's `inspect()` admissions) → drop all five and verify base
-behavior, including the removed `lint` slot, returns. `tests/core.rs`
+wall-time spin) → `plugin install` each starter in order and assert its
+new behavior → negative admission via `plugin install` (a `shape`
+plugin demanding `call`, a declared sub-slot with escalated grants
+under `parent_slot: null`; rejected, active list unchanged, recorded
+in `history.jsonl` and in a live runtime's `inspect()` admissions) →
+`plugin remove` all five and verify base behavior, including the
+removed `lint` slot, returns. `tests/core.rs`
 covers the in-process runtime, MCP round-trip, and ambient-authority
 denial inside guest scripts. `tests/dist.rs` covers distribution:
-`index` listing all five starters, `new` + `install` + `drop` for a
+`plugin list --available` listing all five starters, `plugin new` +
+`plugin check` (dry run: list unchanged, nothing persisted) +
+`plugin install` + `plugin remove`/`plugin rm` for a
 scaffolded plugin (every slot), rejection of a `shape` plugin demanding
 `call`, installing a starter by index name, and installing from a local
 `git` repository over the `github:` clone path (via a `file://` mirror,

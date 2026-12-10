@@ -278,17 +278,14 @@ fn downstream_import_search_execute_policy_and_no_secret_leaks() {
     // read-only downstream tool still flows through the same
     // policy layer (proving the proxy routes via policy, not around).
     let overlay_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/policy/read-only");
-    let submitted = run_cli(&state_dir, &["submit", overlay_dir.to_str().unwrap()]);
-    assert!(
-        submitted.success,
-        "submit policy/read-only failed: {}",
-        submitted.combined()
+    let installed = run_cli(
+        &state_dir,
+        &["plugin", "install", overlay_dir.to_str().unwrap()],
     );
-    let activated = run_cli(&state_dir, &["activate", "policy/read-only"]);
     assert!(
-        activated.success,
-        "activate policy/read-only failed: {}",
-        activated.combined()
+        installed.success,
+        "plugin install policy/read-only failed: {}",
+        installed.combined()
     );
 
     let allowed = execute(

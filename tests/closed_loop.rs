@@ -6,15 +6,16 @@
 //!
 //! Steps: base behavior (search, flaky failure, `delete_item`
 //! allowed, `while (true)` hits the guest wall-time limit) →
-//! `discover/ts-compact` → stacked `policy/read-only` +
-//! `policy/retry-idempotent` → `shape/truncate-8kb` →
-//! `lint/no-while-true` (declared `lint` sub-slot) → negative
-//! admission attempts (escalated grants) → drop everything and
-//! verify base behavior returns.
+//! `codemode plugin install discover/ts-compact` → stacked
+//! `policy/read-only` + `policy/retry-idempotent` →
+//! `shape/truncate-8kb` → `lint/no-while-true` (declared `lint`
+//! sub-slot) → negative admission attempts via `plugin install`
+//! (escalated grants) → `plugin remove` everything and verify
+//! base behavior returns.
 //!
 //! Step 6c (rejected submissions in `inspect` admissions) has two
 //! halves, because each CLI process rebuilds its runtime from the
-//! persisted *active* stack only: the CLI persists rejected submits
+//! persisted *active* stack only: the CLI records rejected installs
 //! in `<state-dir>/history.jsonl` (asserted in the binary flow),
 //! and a second test below submits the same rejected overlays to a
 //! live runtime and asserts they appear in `Runtime::inspect()`
@@ -107,9 +108,9 @@ fn inspect(state_dir: &Path) -> Value {
     parse_stdout(&out, "inspect")
 }
 
-fn stack_text(state_dir: &Path) -> String {
-    let out = run_cli(state_dir, &["stack"]);
-    assert!(out.success, "stack failed: {}", out.combined());
+fn plugin_list_text(state_dir: &Path) -> String {
+    let out = run_cli(state_dir, &["plugin", "list"]);
+    assert!(out.success, "plugin list failed: {}", out.combined());
     out.stdout
 }
 
@@ -117,33 +118,27 @@ fn shipped(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-fn submit_and_activate(state_dir: &Path, relative_dir: &str, name: &str) {
+fn install_overlay(state_dir: &Path, relative_dir: &str, name: &str) {
     let dir = shipped(relative_dir);
-    let submitted = run_cli(state_dir, &["submit", dir.to_str().unwrap()]);
+    let installed = run_cli(state_dir, &["plugin", "install", dir.to_str().unwrap()]);
     assert!(
-        submitted.success,
-        "submit {name} failed: {}",
-        submitted.combined()
+        installed.success,
+        "plugin install {name} failed: {}",
+        installed.combined()
     );
     assert!(
-        submitted.stdout.contains("admitted"),
-        "submit {name} output: {}",
-        submitted.stdout
-    );
-    let activated = run_cli(state_dir, &["activate", name]);
-    assert!(
-        activated.success,
-        "activate {name} failed: {}",
-        activated.combined()
+        installed.stdout.contains("installed and activated"),
+        "plugin install {name} output: {}",
+        installed.stdout
     );
 }
 
-fn drop_overlay(state_dir: &Path, name: &str) {
-    let dropped = run_cli(state_dir, &["drop", name]);
+fn remove_overlay(state_dir: &Path, name: &str) {
+    let removed = run_cli(state_dir, &["plugin", "remove", name]);
     assert!(
-        dropped.success,
-        "drop {name} failed: {}",
-        dropped.combined()
+        removed.success,
+        "plugin remove {name} failed: {}",
+        removed.combined()
     );
 }
 
@@ -303,7 +298,7 @@ fn closed_loop_all_five_starter_overlays() {
             .starts_with("Add two numbers"),
         "base description: {base_search}"
     );
-    assert_eq!(stack_text(&state).trim(), "(base only)");
+    assert_eq!(plugin_list_text(&state).trim(), "(base only)");
 
     // flaky_ping fails transiently on its first attempt in-process.
     let flaky = execute(&state, r#"return await tools.call("flaky_ping", {});"#);
@@ -336,7 +331,7 @@ fn closed_loop_all_five_starter_overlays() {
 
     // 2. discover/ts-compact: search now renders .d.ts signatures
     //    (embedded in `description`; the output schema is pinned).
-    submit_and_activate(&state, "plugins/discover/ts-compact", "discover/ts-compact");
+    install_overlay(&state, "plugins/discover/ts-compact", "discover/ts-compact");
     let compact = search(&state, "math");
     let description = compact["tools"][0]["description"].as_str().unwrap();
     assert!(
@@ -352,13 +347,13 @@ fn closed_loop_all_five_starter_overlays() {
     assert_eq!(compact["tools"][0]["read_only"], json!(true));
 
     // 3. policy stacking: read-only activates first, retry on top.
-    submit_and_activate(&state, "plugins/policy/read-only", "policy/read-only");
-    submit_and_activate(
+    install_overlay(&state, "plugins/policy/read-only", "policy/read-only");
+    install_overlay(
         &state,
         "plugins/policy/retry-idempotent",
         "policy/retry-idempotent",
     );
-    let stack = stack_text(&state);
+    let stack = plugin_list_text(&state);
     assert!(
         stack.lines().any(|line| line == "policy/read-only")
             && stack.lines().any(|line| line == "policy/retry-idempotent"),
@@ -378,7 +373,8 @@ fn closed_loop_all_five_starter_overlays() {
     assert!(
         block_error.contains("policy/read-only")
             && block_error.contains("delete_item")
-            && block_error.contains("blocked"),
+            && block_error.contains("blocked")
+            && block_error.contains("codemode plugin remove policy/read-only"),
         "read-only error is self-correcting: {block_error}"
     );
 
@@ -412,7 +408,7 @@ fn closed_loop_all_five_starter_overlays() {
     assert_eq!(allowed["value"]["result"], json!(42));
 
     // 4. shape/truncate-8kb: secrets scrubbed, huge strings cut.
-    submit_and_activate(&state, "plugins/shape/truncate-8kb", "shape/truncate-8kb");
+    install_overlay(&state, "plugins/shape/truncate-8kb", "shape/truncate-8kb");
     let shaped = execute(
         &state,
         r#"console.log("x".repeat(9000));
@@ -446,7 +442,7 @@ fn closed_loop_all_five_starter_overlays() {
     // 5. lint/no-while-true: the declared `lint` sub-slot rejects
     //    the script BEFORE run_script (zeroed stats, lint error —
     //    contrast the base wall-time envelope from step 1).
-    submit_and_activate(&state, "plugins/lint/no-while-true", "lint/no-while-true");
+    install_overlay(&state, "plugins/lint/no-while-true", "lint/no-while-true");
     for code in ["while (true) {}", "while(true){}"] {
         let linted = execute(&state, code);
         assert_eq!(linted["ok"], json!(false), "linted {code}: {linted}");
@@ -505,14 +501,18 @@ fn closed_loop_all_five_starter_overlays() {
     assert_eq!(lint_slot["layers"][0]["kind"], json!("declared"));
 
     // 6. Negative admission (binary half): escalated overlays are
-    //    rejected with the capability reason; stack unchanged; the
-    //    CLI records both rejected submits in history.jsonl. The
+    //    rejected by `plugin install` with the capability reason; the
+    //    active list is unchanged; the CLI records both rejected
+    //    installs in history.jsonl. The
     //    inspect-admissions half is the live-runtime test below.
-    let before = stack_text(&state);
+    let before = plugin_list_text(&state);
     let adhoc = scratch.path().join("adhoc");
     let (shape_negative, escalated_negative) = write_negative_overlays(&adhoc);
 
-    let shape_rejected = run_cli(&state, &["submit", shape_negative.to_str().unwrap()]);
+    let shape_rejected = run_cli(
+        &state,
+        &["plugin", "install", shape_negative.to_str().unwrap()],
+    );
     assert!(!shape_rejected.success, "shape/needs-call admitted");
     let combined = shape_rejected.combined();
     assert!(combined.contains("capability"), "reason: {combined}");
@@ -521,7 +521,10 @@ fn closed_loop_all_five_starter_overlays() {
         "reason: {combined}"
     );
 
-    let escalated_rejected = run_cli(&state, &["submit", escalated_negative.to_str().unwrap()]);
+    let escalated_rejected = run_cli(
+        &state,
+        &["plugin", "install", escalated_negative.to_str().unwrap()],
+    );
     assert!(!escalated_rejected.success, "escalated sub-slot admitted");
     let combined = escalated_rejected.combined();
     assert!(combined.contains("capability"), "reason: {combined}");
@@ -533,30 +536,34 @@ fn closed_loop_all_five_starter_overlays() {
         combined.contains("\"call\""),
         "escalation names the effect: {combined}"
     );
-    assert_eq!(stack_text(&state), before, "stack changed after rejections");
+    assert_eq!(
+        plugin_list_text(&state),
+        before,
+        "active plugins changed after rejections"
+    );
     assert_eq!(
         inspect(&state)["slots"]["lint"]["declared_by"],
         json!("lint/no-while-true"),
-        "serving stack survived rejected submits"
+        "serving plugins survived rejected installs"
     );
 
     let history = fs::read_to_string(state.join("history.jsonl")).expect("history.jsonl");
     for name in ["shape/needs-call", "lint/escalated-grants"] {
         let recorded = history.lines().any(|line| {
             serde_json::from_str::<Value>(line).is_ok_and(|record| {
-                record["event"] == json!("submit")
+                record["event"] == json!("install")
                     && record["outcome"] == json!("rejected")
                     && record["plugin"] == json!(name)
             })
         });
         assert!(
             recorded,
-            "history.jsonl records rejected {name}:\n{history}"
+            "history.jsonl records rejected install of {name}:\n{history}"
         );
     }
 
-    // 7. Drop everything (declarer last among its dependents is
-    //    moot here: only the declarer uses `lint`); base returns.
+    // 7. Remove everything (only the declarer uses `lint`);
+    //    base returns.
     for name in [
         "lint/no-while-true",
         "shape/truncate-8kb",
@@ -564,9 +571,9 @@ fn closed_loop_all_five_starter_overlays() {
         "policy/read-only",
         "discover/ts-compact",
     ] {
-        drop_overlay(&state, name);
+        remove_overlay(&state, name);
     }
-    assert_eq!(stack_text(&state).trim(), "(base only)");
+    assert_eq!(plugin_list_text(&state).trim(), "(base only)");
     assert_eq!(
         inspect(&state)["slots"]["lint"],
         Value::Null,
@@ -620,7 +627,7 @@ fn closed_loop_all_five_starter_overlays() {
 //
 // The CLI `inspect` command prints `Runtime::inspect_json()` for a
 // runtime rebuilt from the persisted active stack, so cross-process
-// rejected submits are only visible in history.jsonl (asserted
+// rejected installs are only visible in history.jsonl (asserted
 // above). Within one live runtime, however, inspect() must record
 // rejected submits alongside admitted ones (tokens stripped) —
 // submit the same two negative overlays here and check.

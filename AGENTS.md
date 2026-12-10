@@ -1,6 +1,6 @@
 # Codemode — agent instructions
 
-Standalone `codemode` crate (v0.3.1): a single-tool MCP gateway over
+Standalone `codemode` crate (v0.3.2): a single-tool MCP gateway over
 Clay. Agents `search` for tools, then run a short JavaScript script
 with `execute`; every `tools.call(...)` (and every frozen
 `mcp.<server>.<tool>(...)` proxy call, which is exactly
@@ -28,19 +28,22 @@ env, `eval`, or timers).
   default); `build_demo_runtime` = built-in demo tools.
 - `src/dist.rs` — plugin distribution: the embedded starter-plugin
   index (`index.json` via `include_str!`), `github:` source parsing and
-  `git clone --depth 1` into a temp dir (cleanup on drop), install
+  `git clone --depth 1` into a temp dir (cleanup afterwards), `plugin install`
   source resolution (local dir → `github:` → index name; relative
   index sources resolve against the `--index` file's directory, the
   CWD, then the build-time repo root, with a GitHub fallback to this
-  repo at the running version for the embedded index), and `new`
+  repo at the running version for the embedded index), and `plugin new`
   scaffolding (exact `base.rs` slot schemas + a passing declared test).
-- `src/main.rs` — CLI (`search`, `execute`, `index`, `install`, `new`,
-  `submit`, `activate`, `drop`, `inspect`, `stack`, `import`, `mcp`,
-  `skill`). `--state-dir` and `--demo` are recognized anywhere around
-  the subcommand; `--demo` registers the built-in demo tools,
-  otherwise the registry is empty and only imported downstream tools
-  are visible. Public copy says **Plugin** (never the internal term);
-  `submit`/`activate` stay as advanced two-step forms of `install`.
+- `src/main.rs` — CLI with exactly seven top-level commands (`search`,
+  `execute`, `import`, `inspect`, `mcp`, `skill`, `plugin`), where
+  `plugin` groups `list` (`--available` for index starters), `install`,
+  `remove` (alias `rm`), `new`, and `check` (dry-run admission; persists
+  and activates nothing). `plugin` with no subcommand (or `--help`)
+  prints `PLUGIN_USAGE`. `--state-dir`, `--demo`, and `--index` are
+  recognized anywhere around the subcommand; `--demo` registers the
+  built-in demo tools, otherwise the registry is empty and only
+  imported downstream tools are visible. Public copy says **Plugin**
+  (never the internal term).
 - `src/mcp.rs` — stdio JSON-RPC MCP server exposing `search` +
   `execute` over the same slots as the CLI.
 - `index.json` — the five starter plugins (`name`, `version`, `slot`,
@@ -50,10 +53,11 @@ env, `eval`, or timers).
   `policy/read-only`, `policy/retry-idempotent`,
   `shape/truncate-8kb`, `lint/no-while-true`).
 - `tests/` — `core.rs` (in-process + CLI/MCP binary), `closed_loop.rs`
-  (five plugins across OS processes), `downstream.rs` (real import
-  flow; runs **without** `--demo` to prove no demo tools leak),
-  `dist.rs` (index/new/install/drop, rejection, local-git install).
-  `core.rs` / `closed_loop.rs` pass `--demo` to the binary.
+  (five plugins across OS processes via `plugin install`/`remove`),
+  `downstream.rs` (real import flow; runs **without** `--demo` to
+  prove no demo tools leak), `dist.rs` (`plugin list --available`,
+  `plugin new`/`check`/`install`/`remove`/`rm`, rejection, local-git
+  install). `core.rs` / `closed_loop.rs` pass `--demo` to the binary.
 
 ## Invariants
 
@@ -61,11 +65,12 @@ env, `eval`, or timers).
   (git tag, `orkestrate-dot-space/clay`). The only other deps are
   `serde`, `serde_json`, `tokio` — do not add crates.
 - Never bypasses Clay admission: every persisted plugin is
-  re-admitted (`submit` + `activate`) on every startup; nothing from
-  disk runs without passing schema/capability/budget/declared-test
-  checks. There is no trusted restore and no force flag. `install`
-  prints the requested capabilities + admission report and activates
-  only on admission; GitHub clones land in a temp dir removed on drop.
+  re-admitted on every startup; nothing from disk runs without passing
+  schema/capability/budget/declared-test checks. There is no trusted
+  restore and no force flag. `plugin install` prints the requested
+  capabilities + admission report and activates only on admission;
+  `plugin check` runs the same checks without persisting or
+  activating. GitHub clones land in a temp dir removed afterwards.
   Persisted submissions live under `<state-dir>/plugins/<name>.json`
   (the pre-v0.3.1 `overlays/` dir is still read as a fallback).
 - Host-only secrets: `${VAR}` / `{env:VAR}` placeholders expand from

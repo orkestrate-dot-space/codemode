@@ -37,7 +37,7 @@ export default async function main(input, effects) {
       "policy/read-only: tool '" + input.tool + "' is mutating and blocked " +
       "in read-only mode (delete_*, write_*, put_*, kv_put are forbidden). " +
       "Use a read-only tool instead (kv_get, math_add, flaky_ping, echo_secret), " +
-      "or remove this plugin with: drop policy/read-only"
+      "or remove this plugin with: codemode plugin remove policy/read-only"
     );
   }
   return await prev(input);
