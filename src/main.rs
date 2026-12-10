@@ -69,10 +69,26 @@ const SKILL_TEXT: &str = "\
 - `codemode inspect` -> JSON snapshot of active slots, grants, schemas, and admissions.
 
 ## 2. Authoring overlays (Evolutionary AX)
-An overlay directory has `manifest.json` + ES2020 `.js` modules (`export default async function main(input, effects)`):
-- Slots: `discover` (`catalog`), `execute` (`run_script`), `policy` (`call`), `shape` (grants: `[]`).
-- `replaces`: `<slot>` swaps a slot; `extends`: `<slot>` wraps via `import prev from \"clay:prev\";`.
+An overlay directory contains `manifest.json` + ES2020 `.js` files:
+- Auto-discovery: `<dir>/<slot>.js` becomes module `<slot>`; `<dir>/test/check.js` becomes module `\"test/check\"` (relative path, `.js` stripped).
+- Module entry: `export default async function main(input, effects) { ... }`
+- Slots & grants: `discover` (`catalog`), `execute` (`run_script`), `policy` (`call`), `shape` (grants: `[]`).
+- `replaces`: `<slot>` swaps a slot; `extends`: `<slot>` wraps via `import prev from \"clay:prev\";` (`await prev(input)`).
 - Cross-slot calls: `import fn from \"clay:slot/<id>\";` (target runs with its own grants).
+- Schemas: `input_schema` and `output_schema` are required at top level and must match `slots.<slot>.input_schema` / `output_schema` from `codemode inspect`.
+- Declared tests (`tests: [\"test/check\"]`): `test/check.js` exports `export default async function test(input, effects)` (return truthy to pass; return `false` or throw to fail).
+- Minimal `manifest.json` example:
+  ```json
+  {
+    \"name\": \"discover/my-filter\",
+    \"version\": \"0.1.0\",
+    \"extends\": \"discover\",
+    \"required_capabilities\": [],
+    \"input_schema\": { \"<copy slots.discover.input_schema from inspect>\": true },
+    \"output_schema\": { \"<copy slots.discover.output_schema from inspect>\": true },
+    \"tests\": [\"test/check\"]
+  }
+  ```
 - New sub-slots: `declares_slots: [{ id, parent_slot, input_schema, output_schema, grants: { capabilities: [], grants: [] }, budget }]`.
   Note: `required_capabilities` uses `[{ \"effect\": \"call\", \"constraint\": null }]`; `declares_slots[].grants.capabilities` uses `[\"call\"]` (or `[]` when `parent_slot: null`).
 - Lifecycle: `codemode submit <dir>` -> `codemode activate <name>` -> `codemode drop <name>`.";
@@ -470,5 +486,7 @@ mod tests {
         assert!(SKILL_TEXT.contains("clay:prev"));
         assert!(SKILL_TEXT.contains("clay:slot/"));
         assert!(SKILL_TEXT.contains("required_capabilities"));
+        assert!(SKILL_TEXT.contains(r#""tests": ["test/check"]"#));
+        assert!(SKILL_TEXT.contains(".js` stripped"));
     }
 }
