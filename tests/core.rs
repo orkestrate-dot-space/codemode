@@ -665,7 +665,21 @@ fn mcp_stdio_round_trip() {
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
     assert_eq!(names, ["search", "execute"]);
-    assert_eq!(tools[0]["inputSchema"]["required"], json!(["query"]));
+    // `search` query is optional: no `required`, with the optional
+    // substring-filter description on the property.
+    assert!(
+        tools[0]["inputSchema"].get("required").is_none(),
+        "search query must be optional: {}",
+        tools[0]["inputSchema"]
+    );
+    assert!(
+        tools[0]["inputSchema"]["properties"]["query"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Optional substring filter (omit or empty string lists all tools)"),
+        "search query description: {}",
+        tools[0]["inputSchema"]["properties"]["query"]
+    );
     assert_eq!(tools[1]["inputSchema"]["required"], json!(["code"]));
     // The execute tool description teaches MCP-only agents the guest
     // surface: the frozen `mcp.*` proxy, `tools.call`, parallel
@@ -718,5 +732,66 @@ fn mcp_stdio_round_trip() {
     assert_eq!(script_result["value"]["result"], json!(5));
     assert_eq!(script_result["stats"]["tool_calls"], json!(1));
 
+    // tools/call search with `{}` (no `query`) defaults to "" and
+    // lists all tools, exactly like an omitted `arguments` or a null
+    // `query`; a present non-string query is still -32602.
+    let all_demo_tools = [
+        "delete_item",
+        "echo_secret",
+        "flaky_ping",
+        "kv_get",
+        "kv_put",
+        "math_add",
+    ];
+    for (id, params) in [
+        (5, json!({"name": "search", "arguments": {}})),
+        (6, json!({"name": "search"})),
+        (7, json!({"name": "search", "arguments": {"query": null}})),
+    ] {
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": params
+        }));
+        let all = client.recv();
+        assert_eq!(all["id"], json!(id));
+        assert_eq!(all["result"]["isError"], json!(false), "search: {all}");
+        assert_eq!(
+            tool_names(&all["result"]["structuredContent"]),
+            all_demo_tools,
+            "search with no query lists all tools: {all}"
+        );
+    }
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {"name": "search", "arguments": {"query": 42}}
+    }));
+    let bad_query = client.recv();
+    assert_eq!(bad_query["id"], json!(8));
+    assert_eq!(bad_query["error"]["code"], json!(-32602), "{bad_query}");
+
     client.finish();
+}
+
+#[test]
+fn corrupt_stack_json_error_includes_recovery_hint() {
+    let scratch = TempDir::new("corrupt-stack");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("stack.json"), "not json {{{ corrupt").unwrap();
+
+    let out = run_cli(&state_dir, &["search"]);
+    assert!(!out.success, "corrupt stack.json must fail startup");
+    let combined = out.combined();
+    assert!(
+        combined.contains("stack file") && combined.contains("is corrupt"),
+        "corrupt stack error names the file:\n{combined}"
+    );
+    assert!(
+        combined.contains("'{\"active\":[]}'"),
+        "corrupt stack error must include the reset hint '{{\"active\":[]}}':\n{combined}"
+    );
 }

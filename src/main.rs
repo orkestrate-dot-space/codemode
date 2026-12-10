@@ -34,6 +34,7 @@ Commands:
                           `await tools.call(name, args)`,
                           `await mcp.<server>.<tool>(args)` (downstream
                           servers, see `import`), and console.log.
+                          (hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues)
   import <path>           Import downstream stdio MCP servers from a client
                           config (mcpServers / mcp) into <state-dir>/servers.json;
                           codemode self-references and non-stdio entries are
@@ -611,21 +612,23 @@ async fn cmd_plugin_install(
             "plugin '{name}' rejected (requested capabilities: {badge}):\n{checks_text}"
         ));
     }
-    println!("plugin '{name}' admitted");
-    print!("{checks_text}");
     let admitted = report
         .into_admitted()
         .ok_or_else(|| format!("admission of '{name}' produced no token"))?;
-    // Activate BEFORE persisting anything: an activation (load)
-    // failure must never leave an orphan plugin file in
+    // Activate BEFORE printing any success confirmation (and before
+    // persisting anything): an activation (load) failure must never
+    // claim "admitted" on stdout, nor leave an orphan plugin file in
     // <state-dir>/plugins/ (or a stack entry pointing at it).
     if let Err(error) = runtime.activate(admitted).await {
+        print!("{checks_text}");
         state::append_history(
             state_dir,
             json!({"event": "install", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "load_failed", "source": source, "error": error.to_string()}),
         );
         return Err(format!("activating plugin '{name}' failed: {error}"));
     }
+    println!("plugin '{name}' admitted");
+    print!("{checks_text}");
     state::persist_overlay(state_dir, &plugin)?;
     state::write_stack(state_dir, &runtime.stack())?;
     state::append_history(
@@ -669,13 +672,18 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
             "plugin '{name}' rejected (requested capabilities: {badge})"
         ));
     }
-    println!("plugin '{name}' admitted");
     let admitted = report
         .into_admitted()
         .ok_or_else(|| format!("admission of '{name}' produced no token"))?;
+    // Activate (throwaway, per-process) BEFORE printing any success
+    // confirmation: a load failure (e.g. a syntax error with
+    // `tests: []`, which `submit` admits vacuously) must fail cleanly
+    // without claiming "admitted" on stdout. The check breakdown was
+    // already printed above.
     if let Err(error) = runtime.activate(admitted).await {
         return Err(format!("activating plugin '{name}' failed: {error}"));
     }
+    println!("plugin '{name}' admitted");
     println!("plugin '{name}' passed check (not installed)");
     Ok(())
 }
@@ -937,6 +945,8 @@ mod tests {
         assert!(PLUGIN_USAGE.contains("CODEMODE_GITHUB_BASE"));
         assert!(PLUGIN_USAGE.contains("<base>/<owner>/<repo>.git"));
         assert!(USAGE.contains("--version"));
+        assert!(USAGE.contains("(hyphens sanitize - -> _"));
+        assert!(USAGE.contains("my-server/list-issues -> mcp.my_server.list_issues"));
         assert!(!PLUGIN_USAGE.to_lowercase().contains("overlay"));
     }
 

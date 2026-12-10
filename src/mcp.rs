@@ -30,8 +30,7 @@ fn tools_list() -> Value {
                 "description": "Search the codemode tool catalog by name/description substring (empty query lists all tools). Returns {tools: [{name, description, input_schema, read_only}]}.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"],
+                    "properties": {"query": {"type": "string", "description": "Optional substring filter (omit or empty string lists all tools)"}},
                     "additionalProperties": false
                 }
             },
@@ -126,10 +125,15 @@ pub async fn handle_message(runtime: &Runtime, message: &Value) -> Option<Value>
 async fn call_tool(runtime: &Runtime, name: &str, arguments: &Value) -> Result<Value, String> {
     match name {
         "search" => {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "search: arguments.query must be a string".to_string())?;
+            // `query` is optional: omitted or null defaults to ""
+            // (lists all tools); a present non-string is an error.
+            let query = match arguments.get("query") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(value)) => value.as_str(),
+                Some(_) => {
+                    return Err("search: arguments.query must be a string".to_string());
+                }
+            };
             let result = runtime
                 .invoke(&base::discover_id(), json!({"query": query}))
                 .await

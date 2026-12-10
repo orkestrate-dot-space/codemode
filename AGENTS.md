@@ -37,8 +37,8 @@ env, `eval`, or timers).
 - `src/main.rs` — CLI with exactly seven top-level commands (`search`,
   `execute`, `import`, `inspect`, `mcp`, `skill`, `plugin`), where
   `plugin` groups `list` (`--available` for index starters), `install`,
-  `remove` (alias `rm`), `new`, and `check` (dry-run admission; persists
-  and activates nothing). `plugin` with no subcommand (or `--help`)
+  `remove` (alias `rm`), `new`, and `check` (dry-run admission including
+  throwaway activation on a per-process runtime; nothing persisted). `plugin` with no subcommand (or `--help`)
   prints `PLUGIN_USAGE`. `--state-dir`, `--demo`, and `--index` are
   recognized anywhere around the subcommand; `--demo` registers the
   built-in demo tools, otherwise the registry is empty and only
@@ -69,8 +69,9 @@ env, `eval`, or timers).
   schema/capability/budget/declared-test checks. There is no trusted
   restore and no force flag. `plugin install` prints the requested
   capabilities + admission report and activates only on admission;
-  `plugin check` runs the same checks without persisting or
-  activating. GitHub clones land in a temp dir removed afterwards.
+  `plugin check` runs the same checks (submit plus throwaway activation
+  on a per-process runtime, so load failures such as syntax errors with
+  `tests: []` fail identically) without persisting anything. GitHub clones land in a temp dir removed afterwards.
   Persisted submissions live under `<state-dir>/plugins/<name>.json`
   (the pre-v0.3.1 `overlays/` dir is still read as a fallback).
 - Host-only secrets: `${VAR}` / `{env:VAR}` placeholders expand from

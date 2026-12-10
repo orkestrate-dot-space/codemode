@@ -780,6 +780,11 @@ fn plugin_check_rejects_syntax_error_with_no_tests_and_install_leaves_no_orphan(
         "plugin check must dry-run activation:\n{}",
         checked.combined()
     );
+    assert!(
+        !checked.stdout.contains("admitted"),
+        "plugin check must not claim 'admitted' on stdout before activation:\n{}",
+        checked.stdout
+    );
     assert_eq!(
         count_json_files(&state.join("plugins")),
         0,
@@ -796,6 +801,11 @@ fn plugin_check_rejects_syntax_error_with_no_tests_and_install_leaves_no_orphan(
         installed.combined().contains("activating plugin"),
         "install activation failure:\n{}",
         installed.combined()
+    );
+    assert!(
+        !installed.stdout.contains("admitted"),
+        "plugin install must not claim 'admitted' on stdout before activation:\n{}",
+        installed.stdout
     );
     assert_eq!(
         count_json_files(&state.join("plugins")),

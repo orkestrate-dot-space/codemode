@@ -169,8 +169,14 @@ pub fn read_stack(state: &Path) -> Result<Vec<OverlayName>, String> {
     }
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read stack file {}: {error}", path.display()))?;
-    let file: StackFile = serde_json::from_str(&text)
-        .map_err(|error| format!("stack file {} is corrupt: {error}", path.display()))?;
+    let file: StackFile = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "stack file {} is corrupt: {error}; reset or edit {} to '{}'",
+            path.display(),
+            path.display(),
+            "{\"active\":[]}"
+        )
+    })?;
     let mut names = Vec::with_capacity(file.active.len());
     for raw in file.active {
         let name = OverlayName::new(&raw).map_err(|error| {
