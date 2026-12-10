@@ -572,7 +572,7 @@ pub fn build_effect_table(registry: ToolRegistry) -> Result<(EffectTable, Runtim
                             .call_async(&tool, args)
                             .await
                             .map_err(|message| {
-                                Error::InvokeFailed(format!("tool '{tool}' failed: {message}"))
+                                Error::InvokeFailed(format_tool_failure(&tool, &message))
                             })
                     }
                 }),
@@ -635,6 +635,70 @@ fn script_envelope(
     })
 }
 
+/// Strip repetitive `invoke failed:` / `policy invoke for tool '…'
+/// failed:` prefixes, leaving the innermost cause. Clay's
+/// `Error::InvokeFailed` display adds one `invoke failed:` per layer
+/// it crosses (call effect → policy slot → guest `tool_call` →
+/// guest catch), so a single tool failure otherwise surfaces as
+/// `invoke failed: policy invoke for tool 'x' failed: invoke failed:
+/// invoke failed: …`.
+fn strip_repetitive_prefixes(mut message: &str) -> &str {
+    loop {
+        let trimmed = message.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("invoke failed:") {
+            message = rest;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("policy invoke for tool '") {
+            if let Some(end) = rest.find("' failed:") {
+                message = &rest[end + "' failed:".len()..];
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+/// Format one tool failure as a single `tool '<name>' failed: <cause>`
+/// with every repetitive wrapper prefix unwrapped (the cause itself —
+/// a policy block message, a Clay error, a tool handler error — is
+/// preserved verbatim after stripping).
+fn format_tool_failure(tool: &str, raw: &str) -> String {
+    let mut cause = strip_repetitive_prefixes(raw).to_string();
+    loop {
+        cause = strip_repetitive_prefixes(&cause).to_string();
+        let prefix = format!("tool '{tool}' failed:");
+        if let Some(rest) = cause.strip_prefix(&prefix) {
+            cause = rest.trim_start().to_string();
+            continue;
+        }
+        if let Some(rest) = cause.strip_prefix("tool '") {
+            if let Some(end) = rest.find("' failed:") {
+                cause = rest[end + "' failed:".len()..].trim_start().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    if cause.is_empty() {
+        format!("tool '{tool}' failed")
+    } else {
+        format!("tool '{tool}' failed: {cause}")
+    }
+}
+
+/// Clean a guest-facing error message: unwrap repetitive prefixes and
+/// collapse a leading `tool '<name>' failed:` chain to exactly one.
+fn clean_guest_error(raw: &str) -> String {
+    let stripped = strip_repetitive_prefixes(raw);
+    if let Some(rest) = stripped.strip_prefix("tool '") {
+        if let Some(end) = rest.find("' failed:") {
+            return format_tool_failure(&rest[..end], stripped);
+        }
+    }
+    stripped.to_string()
+}
+
 /// Sanitize one namespace segment into a valid JS identifier
 /// (`-` and friends become `_`; a leading digit gets a `_` prefix).
 /// The exact `"<server>/<tool>"` string is still what gets passed to
@@ -676,10 +740,33 @@ fn mcp_namespace_js(tool_names: &[String]) -> String {
             .or_default()
             .insert(sanitize_ident(tool), name.clone());
     }
-    if servers.is_empty() {
-        return "const mcp = Object.freeze({});\n".to_string();
-    }
-    let mut js = String::from("const mcp = Object.freeze({\n");
+    let server_names: Vec<&str> = servers.keys().map(String::as_str).collect();
+    let server_names_literal =
+        serde_json::to_string(&server_names).expect("server names serialize as JSON");
+    // The targets stay frozen (so every server/tool object is
+    // read-only and `Object.isFrozen` holds through the proxy), but
+    // `mcp` itself is a Proxy around the frozen target: reading an
+    // unknown server (or tool) throws a helpful `TypeError` listing
+    // what is available instead of silently yielding `undefined`,
+    // while write/delete traps stay read-only. No `ownKeys` trap:
+    // the default forwards to the target, so `Object.keys(mcp)`
+    // still lists exactly the available servers.
+    let mut js = String::from(
+        "const __codemode_mcp_wrap = (target, kind, names) => new Proxy(target, {\n\
+         get(t, prop) {\n\
+         if (typeof prop === \"symbol\") { return Reflect.get(t, prop); }\n\
+         if (Object.prototype.hasOwnProperty.call(t, prop)) { return Reflect.get(t, prop); }\n\
+         if (prop === \"then\" || prop === \"toJSON\") { return undefined; }\n\
+         if (prop in t) { return Reflect.get(t, prop); }\n\
+         const available = names.length ? names.join(\", \") : \"(none)\";\n\
+         throw new TypeError(\"unknown mcp \" + kind + \" '\" + String(prop) + \"': available \" + kind + \"s are \" + available + \"; names sanitize '-' -> '_' (e.g. my-server/list-issues is mcp.my_server.list_issues)\");\n\
+         },\n\
+         set(t, prop) { throw new TypeError(\"mcp is read-only: cannot set '\" + String(prop) + \"'\"); },\n\
+         defineProperty(t, prop) { throw new TypeError(\"mcp is read-only: cannot define '\" + String(prop) + \"'\"); },\n\
+         deleteProperty(t, prop) { throw new TypeError(\"mcp is read-only: cannot delete '\" + String(prop) + \"'\"); }\n\
+         });\n\
+         const __codemode_mcp_target = {\n",
+    );
     for (server, tools) in &servers {
         js.push_str(&format!("{server}: Object.freeze({{\n"));
         for (tool, exact) in tools {
@@ -691,7 +778,14 @@ fn mcp_namespace_js(tool_names: &[String]) -> String {
         }
         js.push_str("}),\n");
     }
-    js.push_str("});\n");
+    js.push_str("};\n");
+    js.push_str(&format!(
+        "for (const __codemode_srv of {server_names_literal}) {{\n\
+         __codemode_mcp_target[__codemode_srv] = __codemode_mcp_wrap(__codemode_mcp_target[__codemode_srv], \"tool\", Object.keys(__codemode_mcp_target[__codemode_srv]));\n\
+         }}\n\
+         Object.freeze(__codemode_mcp_target);\n\
+         const mcp = __codemode_mcp_wrap(__codemode_mcp_target, \"server\", {server_names_literal});\n"
+    ));
     js
 }
 
@@ -717,7 +811,22 @@ fn wrap_guest_code(code: &str, tool_names: &[String]) -> String {
          };\n\
          const tools = Object.freeze({\n\
            call: async (name, args) => {\n\
-             return await effects.tool_call({ tool: name, args: args === undefined ? null : args });\n\
+             try {\n\
+               return await effects.tool_call({ tool: name, args: args === undefined ? null : args });\n\
+             } catch (e) {\n\
+               let msg = (e && e.message !== undefined && e.message !== null) ? String(e.message) : String(e);\n\
+               for (;;) {\n\
+                 const trimmed = msg.replace(/^\\s+/, \"\");\n\
+                 if (trimmed.startsWith(\"invoke failed:\")) { msg = trimmed.slice(\"invoke failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
+                 if (trimmed.startsWith(\"policy invoke for tool '\")) {\n\
+                   const end = trimmed.indexOf(\"' failed:\");\n\
+                   if (end >= 0) { msg = trimmed.slice(end + \"' failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
+                 }\n\
+                 msg = trimmed;\n\
+                 break;\n\
+               }\n\
+               throw new Error(msg);\n\
+             }\n\
            }\n\
          });\n",
     );
@@ -854,9 +963,7 @@ async fn run_script(
                         .invoke(&base::policy_id(), json!({"tool": tool, "args": args}))
                         .await
                         .map_err(|error| {
-                            Error::InvokeFailed(format!(
-                                "policy invoke for tool '{tool}' failed: {error}"
-                            ))
+                            Error::InvokeFailed(format_tool_failure(&tool, &error.to_string()))
                         })
                 }
             }),
@@ -933,7 +1040,7 @@ async fn run_script(
             let guest_error = envelope
                 .get("error")
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(clean_guest_error);
             let calls = tool_calls.load(Ordering::SeqCst);
             match guest_error {
                 Some(message) => Ok(script_envelope(
@@ -958,7 +1065,10 @@ async fn run_script(
             false,
             Value::Null,
             Vec::new(),
-            Some(format!("run_script: guest execution failed: {error}")),
+            Some(format!(
+                "run_script: guest execution failed: {}",
+                clean_guest_error(&error.to_string())
+            )),
             elapsed_ms(),
             tool_calls.load(Ordering::SeqCst),
         )),
@@ -975,8 +1085,12 @@ mod tests {
         assert_eq!(sanitize_ident("9lives"), "_9lives");
         assert_eq!(sanitize_ident(""), "_");
         let js = mcp_namespace_js(&["math_add".to_string(), "my-server/list-issues".to_string()]);
+        // Frozen targets behind a Proxy: unknown servers throw a
+        // helpful TypeError, `Object.keys(mcp)` still works, and the
+        // exact namespaced name is preserved for `tools.call`.
+        assert!(js.contains("new Proxy(target"), "namespace: {js}");
         assert!(
-            js.contains("const mcp = Object.freeze({"),
+            js.contains("const mcp = __codemode_mcp_wrap(__codemode_mcp_target"),
             "namespace: {js}"
         );
         assert!(js.contains("my_server: Object.freeze({"), "namespace: {js}");
@@ -984,9 +1098,40 @@ mod tests {
             js.contains("list_issues: async (args) => await tools.call(\"my-server/list-issues\""),
             "exact name preserved: {js}"
         );
+        assert!(js.contains("\"my_server\""), "server list: {js}");
+        let empty = mcp_namespace_js(&["math_add".to_string()]);
+        assert!(empty.contains("new Proxy(target"), "empty: {empty}");
+        assert!(empty.contains("\"server\", []"), "empty servers: {empty}");
+    }
+
+    #[test]
+    fn tool_failure_unwraps_repetitive_invoke_prefixes() {
         assert_eq!(
-            mcp_namespace_js(&["math_add".to_string()]),
-            "const mcp = Object.freeze({});\n"
+            format_tool_failure(
+                "secret_admin",
+                "invoke failed: policy invoke for tool 'secret_admin' failed: \
+                 invoke failed: invoke failed: tool 'secret_admin' failed: unknown tool 'secret_admin'",
+            ),
+            "tool 'secret_admin' failed: unknown tool 'secret_admin'"
+        );
+        // A policy block message is preserved verbatim as the cause.
+        assert_eq!(
+            format_tool_failure(
+                "delete_item",
+                "invoke failed: policy/read-only: tool 'delete_item' is mutating and blocked",
+            ),
+            "tool 'delete_item' failed: policy/read-only: tool 'delete_item' is mutating and blocked"
+        );
+        assert_eq!(
+            clean_guest_error("invoke failed: invoke failed: tool 'x' failed: boom"),
+            "tool 'x' failed: boom"
+        );
+        assert_eq!(clean_guest_error("custom boom"), "custom boom");
+        assert_eq!(
+            clean_guest_error(
+                "invoke failed: policy invoke for tool 'x' failed: invoke failed: boom"
+            ),
+            "boom"
         );
     }
 }

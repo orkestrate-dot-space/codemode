@@ -550,7 +550,20 @@ fn derive_plugin_name(
     Ok(candidate)
 }
 
-fn scaffold_slot_js(_slot: &str) -> String {
+fn scaffold_slot_js(slot: &str) -> String {
+    if slot == "discover" {
+        // Guard `tools` against the mock-`null` catalog response at
+        // admission, so editing in a `.filter(...)` step works out
+        // of the box instead of throwing on `null.filter`.
+        return "import prev from \"clay:prev\";\n\
+                \n\
+                export default async function main(input, effects) {\n\
+                \x20 const out = await prev(input);\n\
+                \x20 const tools = Array.isArray(out && out.tools) ? out.tools : [];\n\
+                \x20 return { tools: tools.filter((tool) => tool !== null && typeof tool === \"object\") };\n\
+                }\n"
+            .to_string();
+    }
     "import prev from \"clay:prev\";\n\nexport default async function main(input, effects) {\n  return await prev(input);\n}\n"
         .to_string()
 }
@@ -564,29 +577,43 @@ fn scaffold_slot_js(_slot: &str) -> String {
 /// `shape`, whose schema then rejects it, so its test only checks
 /// that the composed entry point loaded as a function.
 fn scaffold_test_js(slot: &str) -> String {
-    let body = match slot {
-        "discover" => "const out = await SLOT({ query: \"\" }, effects);\n  \
-            return typeof SLOT === \"function\" && out !== null && typeof out === \"object\" && \"tools\" in out;",
-        "execute" => "return typeof SLOT === \"function\";",
-        "policy" => "const out = await SLOT({ tool: \"math_add\", args: { a: 1, b: 2 } }, effects);\n  \
-            return typeof SLOT === \"function\" && (out === null || (out !== null && typeof out === \"object\"));",
-        "shape" => "const out = await SLOT(\n    { ok: true, value: 1, logs: [], error: null, stats: { duration_ms: 1, tool_calls: 2 } },\n    effects\n  );\n  \
-            return typeof SLOT === \"function\" && out.ok === true && out.value === 1 && out.stats.duration_ms === 1;",
-        _ => "return true;",
+    let (body, extra_comment) = match slot {
+        "discover" => (
+            "  const out = await discover({ query: \"\" }, effects);\n\
+             \x20 const tools = Array.isArray(out && out.tools) ? out.tools : [];\n\
+             \x20 const filtered = tools.filter((tool) => tool !== null && typeof tool === \"object\");\n\
+             \x20 return typeof discover === \"function\" && Array.isArray(filtered);",
+            "",
+        ),
+        "execute" => ("  return typeof execute === \"function\";", ""),
+        "policy" => (
+            "  const out = await policy({ tool: \"math_add\", args: { a: 1, b: 2 } }, effects);\n\
+             \x20 return typeof policy === \"function\" && (out === null || (out !== null && typeof out === \"object\"));",
+            "// Note: update this test if the policy blocks math_add. This test calls\n\
+             // the policy head with tool \"math_add\"; if your policy blocks `math_add`\n\
+             // (throws for it), change the tool below to one your policy allows, or\n\
+             // assert that block instead.\n",
+        ),
+        "shape" => (
+            "  const out = await shape(\n\
+             \x20   { ok: true, value: 1, logs: [], error: null, stats: { duration_ms: 1, tool_calls: 2 } },\n\
+             \x20   effects\n\
+             \x20 );\n\
+             \x20 return typeof shape === \"function\" && out.ok === true && out.value === 1 && out.stats.duration_ms === 1;",
+            "",
+        ),
+        _ => ("  return true;", ""),
     };
-    let template = "// Declared admission test for a scaffolded SLOT plugin.\n\
-         // Calls the head SLOT layer (through clay:prev); admission runs it\n\
+    format!(
+        "// Declared admission test for a scaffolded {slot} plugin.\n\
+         // Calls the head {slot} layer (through clay:prev); admission runs it\n\
          // with mock effects, so it checks completion/envelope shape only.\n\
-         import SLOT from \"SLOT\";\n\
+         {extra_comment}import {slot} from \"{slot}\";\n\
          \n\
-         export default async function test(input, effects) {\n\
-         BODY\n\
-         }\n";
-    template
-        .replace("SLOT", slot)
-        .replace("BODY", &body.replace("SLOT", slot))
-        .replacen("\nconst out", "\n  const out", 1)
-        .replacen("\nreturn", "\n  return", 1)
+         export default async function test(input, effects) {{\n\
+         {body}\n\
+         }}\n"
+    )
 }
 
 /// Scaffold a new plugin in `dir`: `manifest.json` (exact slot
@@ -827,6 +854,28 @@ mod tests {
         let js = scaffold_slot_js("policy");
         assert!(js.contains("import prev from \"clay:prev\";"), "{js}");
         assert!(js.contains("return await prev(input);"), "{js}");
+        // The discover scaffold guards `tools` against mock-`null`
+        // in both the slot module and its declared test, so a
+        // user-edited `.filter(...)` works out of the box.
+        let discover_js = scaffold_slot_js("discover");
+        assert!(
+            discover_js.contains("Array.isArray(out && out.tools) ? out.tools : []"),
+            "{discover_js}"
+        );
+        assert!(discover_js.contains(".filter("), "{discover_js}");
+        let discover_test = scaffold_test_js("discover");
+        assert!(
+            discover_test.contains("Array.isArray(out && out.tools) ? out.tools : []"),
+            "{discover_test}"
+        );
+        assert!(discover_test.contains(".filter("), "{discover_test}");
+        // The policy scaffold test warns to update it when the
+        // policy would block the tool it calls.
+        let policy_test = scaffold_test_js("policy");
+        assert!(
+            policy_test.contains("update this test if the policy blocks math_add"),
+            "{policy_test}"
+        );
         for slot in SLOTS {
             let test_js = scaffold_test_js(slot);
             assert!(

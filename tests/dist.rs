@@ -886,3 +886,153 @@ fn plugin_remove_recovers_from_corrupt_persisted_plugin() {
         again.combined()
     );
 }
+
+// -- AX polish regressions: resilient scaffolds, plugin help, and
+//    state-dir creation only on writing commands --------------------
+
+#[test]
+fn scaffold_discover_guards_tools_and_policy_test_warns_about_math_add() {
+    let scratch = TempDir::new("scaffold-resilience");
+    let state = scratch.path().join("state");
+
+    // `plugin new --slot discover`: both the slot module and its
+    // declared test guard `tools` against mock-`null` responses, so
+    // a user-edited `.filter(...)` works out of the box.
+    let discover_dir = scratch.path().join("my-discover");
+    let created = run_cli(
+        &state,
+        &[
+            "plugin",
+            "new",
+            discover_dir.to_str().unwrap(),
+            "--slot",
+            "discover",
+        ],
+    );
+    assert!(
+        created.success,
+        "new discover failed: {}",
+        created.combined()
+    );
+    let guard = "Array.isArray(out && out.tools) ? out.tools : []";
+    let discover_js = fs::read_to_string(discover_dir.join("discover.js")).unwrap();
+    assert!(
+        discover_js.contains(guard),
+        "discover.js must guard tools: {discover_js}"
+    );
+    assert!(
+        discover_js.contains(".filter("),
+        "discover.js: {discover_js}"
+    );
+    let discover_test = fs::read_to_string(discover_dir.join("test").join("check.js")).unwrap();
+    assert!(
+        discover_test.contains(guard),
+        "discover test/check.js must guard tools: {discover_test}"
+    );
+    assert!(
+        discover_test.contains(".filter("),
+        "discover test/check.js: {discover_test}"
+    );
+    // The guarded scaffold still passes admission on attempt #1
+    // (mock catalog returns null under admission).
+    let installed = run_cli(
+        &state,
+        &["plugin", "install", discover_dir.to_str().unwrap()],
+    );
+    assert!(
+        installed.success,
+        "guarded discover scaffold failed admission: {}",
+        installed.combined()
+    );
+    let removed = run_cli(&state, &["plugin", "remove", "discover/my-discover"]);
+    assert!(removed.success, "{}", removed.combined());
+
+    // `plugin new --slot policy`: the declared test notes to update
+    // it if the user's policy blocks the tool it calls.
+    let policy_dir = scratch.path().join("my-policy");
+    let created = run_cli(
+        &state,
+        &[
+            "plugin",
+            "new",
+            policy_dir.to_str().unwrap(),
+            "--slot",
+            "policy",
+        ],
+    );
+    assert!(created.success, "new policy failed: {}", created.combined());
+    let policy_test = fs::read_to_string(policy_dir.join("test").join("check.js")).unwrap();
+    assert!(
+        policy_test.contains("update this test if the policy blocks math_add"),
+        "policy test must warn about math_add blocks: {policy_test}"
+    );
+    assert!(
+        policy_test.contains("`math_add`"),
+        "policy test names the blocked form too: {policy_test}"
+    );
+}
+
+#[test]
+fn plugin_subcommand_help_succeeds_for_every_subcommand() {
+    let scratch = TempDir::new("plugin-subhelp");
+    let state = scratch.path().join("state");
+    for sub in ["list", "install", "remove", "rm", "new", "check"] {
+        for help in ["--help", "-h"] {
+            let out = run_cli(&state, &["plugin", sub, help]);
+            assert!(
+                out.success,
+                "plugin {sub} {help} failed: {}",
+                out.combined()
+            );
+            assert!(
+                out.stdout.contains("codemode plugin"),
+                "plugin {sub} {help} must print plugin usage:\n{}",
+                out.stdout
+            );
+        }
+    }
+    // Unknown flags on subcommands are still rejected.
+    let bogus = run_cli(&state, &["plugin", "check", "--bogus"]);
+    assert!(!bogus.success, "plugin check --bogus accepted");
+}
+
+#[test]
+fn rejected_install_on_fresh_state_dir_creates_it_and_records_history() {
+    let scratch = TempDir::new("rejected-fresh-install");
+    // Deliberately never created before the install attempt.
+    let state = scratch.path().join("fresh-state");
+    assert!(!state.exists());
+    let dir = scratch.path().join("shape-needs-call");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({
+        "name": "shape/needs-call",
+        "version": "0.1.0",
+        "replaces": "shape",
+        "required_capabilities": [{"effect": "call", "constraint": null}],
+        "input_schema": base::script_result_schema(),
+        "output_schema": base::script_result_schema(),
+        "tests": []
+    });
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("shape.js"),
+        "export default function main(input, effects) { return input; }\n",
+    )
+    .unwrap();
+
+    let rejected = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(!rejected.success, "shape/call plugin admitted");
+    // `plugin install` is a writing command: even a rejection
+    // creates the state dir and records the outcome in history.
+    assert!(state.exists(), "rejected install must create the state dir");
+    let history = fs::read_to_string(state.join("history.jsonl"))
+        .expect("history.jsonl written by rejected install");
+    assert!(
+        history.contains("shape/needs-call") && history.contains("\"rejected\""),
+        "history records the rejection:\n{history}"
+    );
+}

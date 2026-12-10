@@ -28,12 +28,19 @@ Usage: codemode [--state-dir <path>] [--demo] <command> [args]
 
 Commands:
   search [query]          Search the tool catalog (discover slot; empty query = all tools); prints JSON
-  execute <code> [--lang js]
+  execute <code>|-|--file <path> [-f <path>] [--lang js]
                           Run JavaScript in the sandbox (execute slot);
-                          prints the ScriptResult JSON. Code may use
+                          prints the ScriptResult JSON. Code is exactly
+                          one argument, `-` (read JS from stdin), or
+                          `--file <path>` / `-f <path>` (read JS from a
+                          file) — not both. Code may use
                           `await tools.call(name, args)`,
                           `await mcp.<server>.<tool>(args)` (downstream
                           servers, see `import`), and console.log.
+                          Use `return <value>;` to produce a value:
+                          expression-only scripts return `null` unless
+                          `return` is used. Default guest limits: 2s
+                          wall time, 32 MiB memory, 100 tool calls.
                           (hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues)
   import <path>           Import downstream stdio MCP servers from a client
                           config (mcpServers / mcp) into <state-dir>/servers.json;
@@ -91,7 +98,9 @@ const SKILL_TEXT: &str = "\
 ## 1. Calling tools (Runtime AX)
 - `codemode search <query>` -> discovers tools (empty unless servers imported or `--demo`).
 - `codemode execute '<code>'` -> runs ES2020 JS in QuickJS (zero ambient fs/net/env):
-  - Downstream MCP tools: `await mcp.<server>.<tool>(args)` (hyphens in server/tool names sanitize `-` -> `_`, e.g. `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`)
+  - Code source: exactly one of `'<code>'`, `-` (stdin: `codemode execute -`), or `--file <path>` / `-f <path>` (a JS file) — never both code and `--file`.
+  - Return/limits: use explicit `return <value>;` to produce a value; expression-only scripts (no `return`) return `null`. Default guest limits: 2s wall time, 32 MiB memory, 100 tool calls per script.
+  - Downstream MCP tools: `await mcp.<server>.<tool>(args)` (hyphens in server/tool names sanitize `-` -> `_`, e.g. `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`); an unknown `mcp.<server>` throws a `TypeError` listing the available servers, and `Object.keys(mcp)` lists them.
   - Any tool by id:       `await tools.call(\"<name>\", args)`
   - Parallel calls:       `await Promise.all([...])`; `console.log(...)` -> `logs[]`
 - `codemode inspect` -> JSON snapshot of active slots, grants, schemas, and admissions.
@@ -167,12 +176,9 @@ async fn dispatch() -> Result<(), String> {
         "execute" => cmd_execute(&state_dir, demo, &rest[1..]).await,
         "inspect" => cmd_inspect(&state_dir, demo, &rest[1..]).await,
         "import" => cmd_import(&state_dir, &rest[1..]).await,
-        "mcp" => cmd_mcp(&state_dir, demo).await,
+        "mcp" => cmd_mcp(&state_dir, demo, &rest[1..]).await,
         "plugin" => cmd_plugin(&state_dir, demo, global_index.as_deref(), &rest[1..]).await,
-        "skill" => {
-            println!("{SKILL_TEXT}");
-            Ok(())
-        }
+        "skill" => cmd_skill(&rest[1..]),
         other => Err(format!("unknown command '{other}'\n{USAGE}")),
     }
 }
@@ -187,6 +193,44 @@ async fn build(state_dir: &Path, demo: bool) -> Result<std::sync::Arc<Runtime>, 
         ToolRegistry::new()
     };
     state::build_runtime_with_registry(state_dir, registry).await
+}
+
+fn is_help_token(arg: &str) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+fn has_help(args: &[String]) -> bool {
+    args.iter().any(|arg| is_help_token(arg))
+}
+
+/// Reject an argument that looks like a flag where the command takes
+/// none (unknown-flag error instead of silently treating it as a
+/// query/code/path). Returns the error when `arg` is such a flag.
+fn unknown_flag_error(command: &str, usage: &str, arg: &str) -> Option<String> {
+    if arg.starts_with("--") || (arg.starts_with('-') && arg.len() > 1) {
+        Some(format!("{command}: unknown flag '{arg}'\n{usage}"))
+    } else {
+        None
+    }
+}
+
+fn cmd_skill(args: &[String]) -> Result<(), String> {
+    if has_help(args) {
+        // `skill --help`: usage header plus the cheat-sheet itself.
+        println!("{USAGE}\n\n{SKILL_TEXT}");
+        return Ok(());
+    }
+    if args.is_empty() {
+        println!("{SKILL_TEXT}");
+        return Ok(());
+    }
+    let arg = &args[0];
+    if let Some(error) = unknown_flag_error("skill", USAGE, arg) {
+        return Err(error);
+    }
+    Err(format!(
+        "skill: unexpected argument '{arg}' (skill takes no arguments)\n{USAGE}"
+    ))
 }
 
 /// Pull every `--state-dir <path>` / `--state-dir=<path>`, every
@@ -239,9 +283,34 @@ fn extract_global_flags(
     Ok((state_dir, demo, index_path, rest))
 }
 
+/// `search` arguments: at most one positional query (quote a phrase
+/// with spaces as one argument); unknown flags are rejected, never
+/// treated as a query. No query defaults to "" (lists all tools).
+fn parse_search_args(args: &[String]) -> Result<String, String> {
+    let mut query: Option<String> = None;
+    for arg in args {
+        if is_help_token(arg) {
+            continue;
+        }
+        if let Some(error) = unknown_flag_error("search", USAGE, arg) {
+            return Err(error);
+        }
+        if query.is_some() {
+            return Err(format!(
+                "search: unexpected extra argument '{arg}' (search takes at most one query; quote a phrase containing spaces as one argument)\n{USAGE}"
+            ));
+        }
+        query = Some(arg.clone());
+    }
+    Ok(query.unwrap_or_default())
+}
+
 async fn cmd_search(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    // No query defaults to "" (lists all tools).
-    let query = args.join(" ");
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let query = parse_search_args(args)?;
     let runtime = build(state_dir, demo).await?;
     let result = runtime
         .invoke(&base::discover_id(), json!({"query": query}))
@@ -250,8 +319,34 @@ async fn cmd_search(state_dir: &Path, demo: bool, args: &[String]) -> Result<(),
     print_json(&result)
 }
 
+/// Where `execute` reads its JavaScript from: one inline code
+/// argument, `-` (stdin), or `--file <path>` / `-f <path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecuteSource {
+    Code(String),
+    Stdin,
+    File(PathBuf),
+}
+
 async fn cmd_execute(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
-    let (code, language) = parse_execute_args(args)?;
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let (source, language) = parse_execute_args(args)?;
+    let code = match &source {
+        ExecuteSource::Code(code) => code.clone(),
+        ExecuteSource::Stdin => {
+            use std::io::Read as _;
+            let mut buffer = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buffer)
+                .map_err(|error| format!("execute: cannot read stdin: {error}"))?;
+            buffer
+        }
+        ExecuteSource::File(path) => fs::read_to_string(path)
+            .map_err(|error| format!("execute: cannot read file '{}': {error}", path.display()))?,
+    };
     let runtime = build(state_dir, demo).await?;
     let result = runtime
         .invoke(
@@ -265,15 +360,25 @@ async fn cmd_execute(state_dir: &Path, demo: bool, args: &[String]) -> Result<()
     print_json(&result)
 }
 
-/// `execute` arguments: code tokens joined with spaces, plus an
-/// optional `--lang <language>` / `--lang=<language>` anywhere.
-fn parse_execute_args(args: &[String]) -> Result<(String, String), String> {
+/// `execute` arguments: exactly one code source — one positional
+/// code argument or `-` (stdin), or `--file <path>` / `-f <path>`
+/// (also `--file=<path>` / `-f=<path>`) — plus an optional
+/// `--lang <language>` / `--lang=<language>` anywhere. Extra
+/// positional arguments, unknown flags, a repeated `--file`, and
+/// code together with `--file` are all rejected (never concatenated
+/// or silently ignored).
+fn parse_execute_args(args: &[String]) -> Result<(ExecuteSource, String), String> {
     let mut language = "js".to_string();
-    let mut code_parts: Vec<String> = Vec::new();
+    let mut code_arg: Option<String> = None;
+    let mut file_path: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--lang" {
+        if is_help_token(arg) {
+            // Handled by `cmd_execute` before parsing; keep parsing
+            // strict if called directly.
+            return Err(format!("execute: unknown flag '{arg}'\n{USAGE}"));
+        } else if arg == "--lang" {
             let value = args
                 .get(index + 1)
                 .ok_or_else(|| "execute: --lang requires a language".to_string())?;
@@ -285,15 +390,57 @@ fn parse_execute_args(args: &[String]) -> Result<(String, String), String> {
             }
             language = value.to_string();
             index += 1;
+        } else if arg == "--file" || arg == "-f" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "execute: --file requires a path".to_string())?;
+            if file_path.is_some() {
+                return Err(format!(
+                    "execute: conflicting --file/-f given more than once\n{USAGE}"
+                ));
+            }
+            file_path = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg
+            .strip_prefix("--file=")
+            .or_else(|| arg.strip_prefix("-f="))
+        {
+            if value.is_empty() {
+                return Err("execute: --file requires a non-empty path".to_string());
+            }
+            if file_path.is_some() {
+                return Err(format!(
+                    "execute: conflicting --file/-f given more than once\n{USAGE}"
+                ));
+            }
+            file_path = Some(PathBuf::from(value));
+            index += 1;
+        } else if let Some(error) = unknown_flag_error("execute", USAGE, arg) {
+            return Err(error);
+        } else if code_arg.is_some() {
+            return Err(format!(
+                "execute: unexpected extra argument '{arg}' (pass exactly one code argument, '-', or --file <path>; quote code containing spaces as one argument)\n{USAGE}"
+            ));
         } else {
-            code_parts.push(arg.clone());
+            code_arg = Some(arg.clone());
             index += 1;
         }
     }
-    if code_parts.is_empty() {
-        return Err(format!("execute requires code\n{USAGE}"));
+    if code_arg.is_some() && file_path.is_some() {
+        return Err(format!(
+            "execute: conflicting code argument and --file/-f: pass exactly one of <code>, -, or --file <path>\n{USAGE}"
+        ));
     }
-    Ok((code_parts.join(" "), language))
+    let source = if let Some(path) = file_path {
+        ExecuteSource::File(path)
+    } else {
+        match code_arg {
+            Some(code) if code == "-" => ExecuteSource::Stdin,
+            Some(code) => ExecuteSource::Code(code),
+            None => return Err(format!("execute requires code\n{USAGE}")),
+        }
+    };
+    Ok((source, language))
 }
 
 fn print_json(value: &Value) -> Result<(), String> {
@@ -367,6 +514,15 @@ enum PluginCommand {
 /// the caller prints as `PLUGIN_USAGE`.
 fn parse_plugin_args(args: &[String]) -> Result<PluginCommand, String> {
     if args.is_empty() {
+        return Ok(PluginCommand::Help);
+    }
+    // `<subcommand> --help` / `-h` (e.g. `plugin check --help`)
+    // prints the plugin usage, exactly like bare `plugin --help`.
+    if matches!(
+        args[0].as_str(),
+        "list" | "install" | "remove" | "rm" | "new" | "check"
+    ) && has_help(&args[1..])
+    {
         return Ok(PluginCommand::Help);
     }
     match args[0].as_str() {
@@ -599,6 +755,11 @@ async fn cmd_plugin_install(
         .map(|grant| grant.effect.as_str().to_string())
         .collect();
     let badge = dist::capabilities_badge(&requested);
+    // `plugin install` is a writing command: it may create the
+    // state dir (so a rejected/failed install is still recorded in
+    // `history.jsonl` on a fresh state dir). Read-only commands
+    // never do this (see `state::build_runtime_with_registry`).
+    state::ensure_layout(state_dir)?;
     println!("plugin '{name}' ({mode} {slot}): requested capabilities: {badge}");
     let report = runtime.submit(plugin.clone()).await;
     let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
@@ -741,6 +902,10 @@ async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Resu
 }
 
 async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let pretty = parse_inspect_args(args)?;
     let runtime = build(state_dir, demo).await?;
     let text = if pretty {
@@ -755,15 +920,20 @@ async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<()
     Ok(())
 }
 
-/// `inspect` arguments: optional `--pretty` (indented JSON); anything
-/// else is an unknown flag.
+/// `inspect` arguments: optional `--pretty` (indented JSON);
+/// anything else is rejected (unknown flag / unexpected argument),
+/// never silently ignored.
 fn parse_inspect_args(args: &[String]) -> Result<bool, String> {
     let mut pretty = false;
     for arg in args {
         if arg == "--pretty" {
             pretty = true;
-        } else {
+        } else if arg.starts_with('-') {
             return Err(format!("inspect: unknown flag '{arg}'\n{USAGE}"));
+        } else {
+            return Err(format!(
+                "inspect: unexpected argument '{arg}' (inspect takes no positional arguments)\n{USAGE}"
+            ));
         }
     }
     Ok(pretty)
@@ -786,8 +956,15 @@ fn print_stack(runtime: &Runtime) {
 /// servers into `<state-dir>/servers.json` with `${VAR}` /
 /// `{env:VAR}` placeholders preserved unexpanded.
 async fn cmd_import(state_dir: &Path, args: &[String]) -> Result<(), String> {
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if args.len() != 1 {
         return Err(format!("import requires exactly one config path\n{USAGE}"));
+    }
+    if let Some(error) = unknown_flag_error("import", USAGE, &args[0]) {
+        return Err(error);
     }
     let path = Path::new(&args[0]);
     let text = fs::read_to_string(path)
@@ -814,7 +991,19 @@ async fn cmd_import(state_dir: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_mcp(state_dir: &Path, demo: bool) -> Result<(), String> {
+async fn cmd_mcp(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
+    if has_help(args) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if let Some(arg) = args.first() {
+        if let Some(error) = unknown_flag_error("mcp", USAGE, arg) {
+            return Err(error);
+        }
+        return Err(format!(
+            "mcp: unexpected argument '{arg}' (mcp takes no arguments)\n{USAGE}"
+        ));
+    }
     let runtime = build(state_dir, demo).await?;
     mcp::serve_stdio(runtime).await
 }
@@ -828,21 +1017,83 @@ mod tests {
     }
 
     #[test]
-    fn execute_args_extract_lang_and_join_code() {
+    fn execute_args_extract_lang_stdin_and_file_sources() {
         assert_eq!(
             parse_execute_args(&strings(&["return 1;", "--lang", "javascript"])).unwrap(),
-            ("return 1;".to_string(), "javascript".to_string())
+            (
+                ExecuteSource::Code("return 1;".to_string()),
+                "javascript".to_string()
+            )
         );
         assert_eq!(
-            parse_execute_args(&strings(&["--lang=js", "return", "2;"])).unwrap(),
-            ("return 2;".to_string(), "js".to_string())
+            parse_execute_args(&strings(&["--lang=js", "return 2;"])).unwrap(),
+            (
+                ExecuteSource::Code("return 2;".to_string()),
+                "js".to_string()
+            )
         );
         assert_eq!(
             parse_execute_args(&strings(&["return 3;"])).unwrap(),
-            ("return 3;".to_string(), "js".to_string())
+            (
+                ExecuteSource::Code("return 3;".to_string()),
+                "js".to_string()
+            )
         );
+        // `-` reads JS from stdin; `--file`/`-f` read JS from a file.
+        assert_eq!(
+            parse_execute_args(&strings(&["-"])).unwrap(),
+            (ExecuteSource::Stdin, "js".to_string())
+        );
+        assert_eq!(
+            parse_execute_args(&strings(&["-", "--lang", "javascript"])).unwrap(),
+            (ExecuteSource::Stdin, "javascript".to_string())
+        );
+        for args in [
+            strings(&["--file", "script.js"]),
+            strings(&["-f", "script.js"]),
+            strings(&["--file=script.js"]),
+            strings(&["-f=script.js"]),
+        ] {
+            assert_eq!(
+                parse_execute_args(&args).unwrap(),
+                (
+                    ExecuteSource::File(PathBuf::from("script.js")),
+                    "js".to_string()
+                ),
+                "{args:?}"
+            );
+        }
         assert!(parse_execute_args(&[]).is_err());
         assert!(parse_execute_args(&strings(&["--lang"])).is_err());
+        assert!(parse_execute_args(&strings(&["--file"])).is_err());
+        // Strict: extra positionals and unknown flags are rejected,
+        // never concatenated or treated as code.
+        assert!(parse_execute_args(&strings(&["return 1;", "extra;"])).is_err());
+        assert!(parse_execute_args(&strings(&["--bogus"])).is_err());
+        assert!(parse_execute_args(&strings(&["-x"])).is_err());
+        // Conflicting code + --file (including `-` + --file) is rejected.
+        for args in [
+            strings(&["return 1;", "--file", "script.js"]),
+            strings(&["--file", "script.js", "return 1;"]),
+            strings(&["-", "--file", "script.js"]),
+            strings(&["--file", "a.js", "-f", "b.js"]),
+        ] {
+            let error = parse_execute_args(&args).unwrap_err();
+            assert!(error.contains("conflicting"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn search_args_are_strict_about_flags_and_extra_positionals() {
+        assert_eq!(parse_search_args(&[]).unwrap(), "");
+        assert_eq!(parse_search_args(&strings(&["math"])).unwrap(), "math");
+        assert_eq!(
+            parse_search_args(&strings(&["math add"])).unwrap(),
+            "math add"
+        );
+        assert!(parse_search_args(&strings(&["--unknown"])).is_err());
+        assert!(parse_search_args(&strings(&["-x"])).is_err());
+        assert!(parse_search_args(&strings(&["math", "extra"])).is_err());
     }
 
     #[test]
@@ -850,6 +1101,8 @@ mod tests {
         assert!(!parse_inspect_args(&[]).unwrap());
         assert!(parse_inspect_args(&strings(&["--pretty"])).unwrap());
         assert!(parse_inspect_args(&strings(&["--bogus"])).is_err());
+        assert!(parse_inspect_args(&strings(&["extra"])).is_err());
+        assert!(parse_inspect_args(&strings(&["--pretty", "extra"])).is_err());
     }
 
     #[test]
@@ -947,6 +1200,17 @@ mod tests {
         assert!(USAGE.contains("--version"));
         assert!(USAGE.contains("(hyphens sanitize - -> _"));
         assert!(USAGE.contains("my-server/list-issues -> mcp.my_server.list_issues"));
+        // execute sources + return semantics + guest limits.
+        assert!(USAGE.contains("--file <path>"), "USAGE missing --file");
+        assert!(USAGE.contains("-f <path>"), "USAGE missing -f");
+        assert!(USAGE.contains("return <value>;"), "USAGE missing return");
+        assert!(
+            USAGE.contains("expression-only scripts return `null`"),
+            "USAGE missing return semantics"
+        );
+        for limits in ["2s", "32 MiB", "100 tool calls"] {
+            assert!(USAGE.contains(limits), "USAGE missing limits {limits}");
+        }
         assert!(!PLUGIN_USAGE.to_lowercase().contains("overlay"));
     }
 
@@ -966,6 +1230,17 @@ mod tests {
         assert!(SKILL_TEXT.contains("codemode plugin rm"));
         assert!(SKILL_TEXT.contains("throw new Error(...)"));
         assert!(SKILL_TEXT.contains("sanitize `-` -> `_`"));
+        // execute `-`/`--file`, explicit-return semantics, and limits.
+        assert!(SKILL_TEXT.contains("codemode execute -"));
+        assert!(SKILL_TEXT.contains("--file <path>"));
+        assert!(SKILL_TEXT.contains("-f <path>"));
+        assert!(SKILL_TEXT.contains("return <value>;"));
+        assert!(SKILL_TEXT.contains("expression-only scripts"));
+        assert!(SKILL_TEXT.contains("return `null`"));
+        for limits in ["2s wall time", "32 MiB", "100 tool calls"] {
+            assert!(SKILL_TEXT.contains(limits), "SKILL_TEXT missing {limits}");
+        }
+        assert!(SKILL_TEXT.contains("Object.keys(mcp)"));
         assert!(SKILL_TEXT.contains("CODEMODE_GITHUB_BASE"));
         assert!(SKILL_TEXT.contains("<base>/<owner>/<repo>.git"));
         assert!(!SKILL_TEXT.contains("codemode install"));
@@ -986,6 +1261,16 @@ mod tests {
             parse_plugin_args(&strings(&["help"])).unwrap(),
             PluginCommand::Help
         );
+        // `<subcommand> --help`/`-h` is Help for every subcommand.
+        for sub in ["list", "install", "remove", "rm", "new", "check"] {
+            for help in ["--help", "-h"] {
+                assert_eq!(
+                    parse_plugin_args(&strings(&[sub, help])).unwrap(),
+                    PluginCommand::Help,
+                    "{sub} {help}"
+                );
+            }
+        }
         assert_eq!(
             parse_plugin_args(&strings(&["list"])).unwrap(),
             PluginCommand::List {

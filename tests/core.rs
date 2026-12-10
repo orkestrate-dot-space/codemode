@@ -381,6 +381,18 @@ async fn policy_overlay_can_block_a_tool() {
         blocked["error"].as_str().unwrap().contains("blocked"),
         "block reason: {blocked}"
     );
+    // The policy cause is preserved after exactly one clean prefix:
+    // no repetitive `invoke failed:` / `policy invoke …` nesting.
+    let blocked_error = blocked["error"].as_str().unwrap();
+    assert!(
+        blocked_error.starts_with("tool 'delete_item' failed: "),
+        "clean tool-failure prefix: {blocked_error}"
+    );
+    assert!(
+        !blocked_error.contains("invoke failed:")
+            && !blocked_error.contains("policy invoke for tool"),
+        "repetitive invoke prefixes unwrapped: {blocked_error}"
+    );
 
     // Non-blocked tools still work through the same policy overlay.
     let allowed = execute(
@@ -414,6 +426,33 @@ fn run_cli(state_dir: &Path, args: &[&str]) -> CliOutcome {
         .args(args)
         .output()
         .unwrap();
+    CliOutcome {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// Like [`run_cli`] but feeds `input` to the child's stdin (for
+/// `codemode execute -`).
+fn run_cli_stdin(state_dir: &Path, args: &[&str], input: &str) -> CliOutcome {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codemode"))
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--demo")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .expect("child stdin piped")
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
     CliOutcome {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -794,4 +833,427 @@ fn corrupt_stack_json_error_includes_recovery_hint() {
         combined.contains("'{\"active\":[]}'"),
         "corrupt stack error must include the reset hint '{{\"active\":[]}}':\n{combined}"
     );
+}
+
+// -- AX polish regressions: clean errors, execute sources, strict CLI,
+//    no state-dir creation on read-only commands, mcp Proxy ---------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_errors_are_unwrapped_to_a_single_tool_failed_prefix() {
+    let runtime = builtin_runtime().await;
+
+    // Uncaught unknown-tool failure: exactly one clean prefix, the
+    // underlying cause intact, no `invoke failed:` nesting at all.
+    let blocked = execute(&runtime, r#"return await tools.call("secret_admin", {});"#).await;
+    assert_eq!(blocked["ok"], json!(false), "blocked: {blocked}");
+    let error = blocked["error"].as_str().unwrap();
+    assert_eq!(
+        error,
+        "tool 'secret_admin' failed: unknown tool 'secret_admin'"
+    );
+    assert!(!error.contains("invoke failed:"), "unwrapped: {error}");
+    assert!(
+        !error.contains("policy invoke for tool"),
+        "unwrapped: {error}"
+    );
+
+    // Caught in guest JS (flaky first attempt fails): the guest sees
+    // the same single clean prefix, still with the cause intact.
+    let caught = execute(
+        &runtime,
+        r#"try { await tools.call("flaky_ping", {}); } catch (e) { return String(e.message || e); }"#,
+    )
+    .await;
+    assert_eq!(caught["ok"], json!(true), "caught script: {caught}");
+    let caught_error = caught["value"].as_str().expect("caught message");
+    assert!(
+        caught_error.starts_with("tool 'flaky_ping' failed: "),
+        "caught prefix: {caught_error}"
+    );
+    assert!(
+        caught_error.contains("transient"),
+        "cause kept: {caught_error}"
+    );
+    assert!(
+        !caught_error.contains("invoke failed:"),
+        "unwrapped: {caught_error}"
+    );
+    assert!(
+        !caught_error.contains("policy invoke for tool"),
+        "unwrapped: {caught_error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_proxy_unknown_server_throws_helpful_and_stays_frozen() {
+    let runtime = builtin_runtime().await;
+
+    // No downstream servers: keys are empty, the namespace is frozen.
+    let keys = execute(&runtime, "return Object.keys(mcp);").await;
+    assert_eq!(keys["ok"], json!(true), "keys: {keys}");
+    assert_eq!(keys["value"], json!([]));
+    let frozen = execute(&runtime, "return Object.isFrozen(mcp);").await;
+    assert_eq!(frozen["value"], json!(true), "frozen: {frozen}");
+
+    // Unknown server: a helpful TypeError listing what is available
+    // (here: none) and noting `-` -> `_` sanitization.
+    let unknown = execute(&runtime, "return mcp.nope;").await;
+    assert_eq!(unknown["ok"], json!(false), "unknown: {unknown}");
+    let error = unknown["error"].as_str().unwrap();
+    assert!(
+        error.contains("unknown mcp server 'nope'"),
+        "error: {error}"
+    );
+    assert!(
+        error.contains("available servers are (none)"),
+        "error: {error}"
+    );
+    assert!(error.contains("'-' -> '_'"), "sanitization note: {error}");
+
+    // Mutation still throws (read-only traps intact behind the Proxy).
+    let mutated = execute(&runtime, "mcp.evil = {}; return 1;").await;
+    assert_eq!(mutated["ok"], json!(false), "mutated: {mutated}");
+    assert!(
+        mutated["error"]
+            .as_str()
+            .unwrap()
+            .contains("mcp is read-only"),
+        "mutation error: {mutated}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_proxy_known_server_lists_tools_and_rejects_unknown_tool() {
+    let registry = effects::ToolRegistry::new();
+    registry
+        .register_fn(
+            effects::ToolDescriptor {
+                name: "my-server/list-issues".to_string(),
+                description: "List issues on the fake downstream server".to_string(),
+                input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                read_only: true,
+            },
+            |_args: Value| Ok(json!({"issues": [1, 2]})),
+        )
+        .expect("namespaced tool registers");
+    let runtime = state::build_in_memory_runtime(registry)
+        .await
+        .expect("runtime builds");
+
+    let keys = execute(&runtime, "return Object.keys(mcp);").await;
+    assert_eq!(keys["value"], json!(["my_server"]), "server keys: {keys}");
+    let tool_keys = execute(&runtime, "return Object.keys(mcp.my_server);").await;
+    assert_eq!(
+        tool_keys["value"],
+        json!(["list_issues"]),
+        "tool keys: {tool_keys}"
+    );
+
+    // The known sanitized path still calls the exact namespaced tool.
+    let called = execute(&runtime, "return await mcp.my_server.list_issues({});").await;
+    assert_eq!(called["ok"], json!(true), "called: {called}");
+    assert_eq!(called["value"], json!({"issues": [1, 2]}));
+
+    // Unknown tool on a known server lists that server's tools.
+    let unknown = execute(&runtime, "return mcp.my_server.nope;").await;
+    assert_eq!(unknown["ok"], json!(false), "unknown tool: {unknown}");
+    let error = unknown["error"].as_str().unwrap();
+    assert!(error.contains("unknown mcp tool 'nope'"), "error: {error}");
+    assert!(error.contains("list_issues"), "available tools: {error}");
+    assert!(error.contains("'-' -> '_'"), "sanitization note: {error}");
+
+    // Unknown server names the available servers.
+    let bad_server = execute(&runtime, "return mcp.nope.list_issues({});").await;
+    assert_eq!(bad_server["ok"], json!(false), "bad server: {bad_server}");
+    let error = bad_server["error"].as_str().unwrap();
+    assert!(
+        error.contains("unknown mcp server 'nope'"),
+        "error: {error}"
+    );
+    assert!(error.contains("my_server"), "available servers: {error}");
+
+    // Server objects stay read-only through the Proxy.
+    let mutated = execute(&runtime, "mcp.my_server.evil = 1; return 1;").await;
+    assert_eq!(mutated["ok"], json!(false), "mutated: {mutated}");
+    assert!(
+        mutated["error"]
+            .as_str()
+            .unwrap()
+            .contains("mcp is read-only"),
+        "mutation error: {mutated}"
+    );
+    let frozen = execute(&runtime, "return Object.isFrozen(mcp.my_server);").await;
+    assert_eq!(frozen["value"], json!(true), "server frozen: {frozen}");
+}
+
+#[test]
+fn cli_execute_stdin_and_file_sources_and_conflicts() {
+    let scratch = TempDir::new("cli-execute-sources");
+    let state_dir = scratch.path().join("state");
+    let script_path = scratch.path().join("script.js");
+    fs::write(
+        &script_path,
+        r#"return await tools.call("math_add", {a: 2, b: 3});"#,
+    )
+    .unwrap();
+    let script_arg = script_path.to_str().unwrap();
+
+    // `-` reads JS from stdin.
+    let stdin = run_cli_stdin(
+        &state_dir,
+        &["execute", "-"],
+        r#"return await tools.call("math_add", {a: 2, b: 3});"#,
+    );
+    assert!(stdin.success, "execute - failed: {}", stdin.combined());
+    let stdin_result: Value =
+        serde_json::from_str(stdin.stdout.trim()).expect("execute prints JSON");
+    assert_eq!(
+        stdin_result["ok"],
+        json!(true),
+        "stdin result: {stdin_result}"
+    );
+    assert_eq!(stdin_result["value"]["result"], json!(5));
+
+    // `--file <path>`, `-f <path>`, and `--file=<path>` read from a file.
+    for args in [
+        vec!["execute", "--file", script_arg],
+        vec!["execute", "-f", script_arg],
+        vec!["execute", &format!("--file={script_arg}")],
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} failed: {}", out.combined());
+        let result: Value = serde_json::from_str(out.stdout.trim()).expect("execute JSON");
+        assert_eq!(result["ok"], json!(true), "{args:?}: {result}");
+        assert_eq!(result["value"]["result"], json!(5), "{args:?}: {result}");
+    }
+
+    // Conflicting code + --file (including `-` + --file) is rejected.
+    for args in [
+        vec!["execute", "return 1;", "--file", script_arg],
+        vec!["execute", "-", "--file", script_arg],
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        assert!(
+            out.combined().contains("conflicting"),
+            "conflict named: {}",
+            out.combined()
+        );
+    }
+
+    // Extra stray positionals and unknown flags are rejected, not
+    // concatenated into the code or treated as code.
+    let extra = run_cli(&state_dir, &["execute", "return 1;", "extra;"]);
+    assert!(!extra.success, "extra positional accepted");
+    assert!(
+        extra.combined().contains("unexpected extra argument"),
+        "extra positional named: {}",
+        extra.combined()
+    );
+    let bogus = run_cli(&state_dir, &["execute", "--bogus"]);
+    assert!(!bogus.success, "unknown flag accepted as code");
+    assert!(
+        bogus.combined().contains("unknown flag '--bogus'"),
+        "unknown flag named: {}",
+        bogus.combined()
+    );
+
+    // A missing --file path is a clear read error.
+    let missing = run_cli(
+        &state_dir,
+        &[
+            "execute",
+            "--file",
+            &scratch.path().join("nope.js").to_string_lossy(),
+        ],
+    );
+    assert!(!missing.success, "missing file accepted");
+    assert!(
+        missing.combined().contains("cannot read file"),
+        "missing file named: {}",
+        missing.combined()
+    );
+}
+
+#[test]
+fn cli_strict_flags_help_and_skill_limits() {
+    let scratch = TempDir::new("cli-strict");
+    let state_dir = scratch.path().join("state");
+
+    // `--help`/`-h` works cleanly on every subcommand (exit 0,
+    // usage/skill text on stdout, never treated as a query/code).
+    for (args, needle) in [
+        (vec!["search", "--help"], "search [query]"),
+        (vec!["execute", "--help"], "--file <path>"),
+        (vec!["inspect", "--help"], "inspect [--pretty]"),
+        (vec!["skill", "--help"], "agent quick reference"),
+        (vec!["plugin", "check", "--help"], "check <dir>"),
+        (vec!["plugin", "check", "-h"], "check <dir>"),
+        (vec!["import", "--help"], "import <path>"),
+        (vec!["mcp", "--help"], "Usage: codemode"),
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} --help failed: {}", out.combined());
+        assert!(
+            out.stdout.contains(needle),
+            "{args:?} help missing {needle:?}:\n{}",
+            out.stdout
+        );
+    }
+
+    // `skill --help` shows both the usage header and the cheat-sheet.
+    let skill_help = run_cli(&state_dir, &["skill", "--help"]);
+    assert!(
+        skill_help.success,
+        "skill --help failed: {}",
+        skill_help.combined()
+    );
+    assert!(
+        skill_help.stdout.contains("Usage: codemode"),
+        "skill --help usage:\n{}",
+        skill_help.stdout
+    );
+    assert!(
+        skill_help.stdout.contains("agent quick reference"),
+        "skill --help cheat-sheet:\n{}",
+        skill_help.stdout
+    );
+
+    // Unknown flags are rejected with a clear error instead of
+    // being treated as a query/code/path.
+    for (args, needle) in [
+        (
+            vec!["search", "--unknown"],
+            "search: unknown flag '--unknown'",
+        ),
+        (
+            vec!["inspect", "--bogus"],
+            "inspect: unknown flag '--bogus'",
+        ),
+        (vec!["skill", "--bogus"], "skill: unknown flag '--bogus'"),
+        (vec!["mcp", "--bogus"], "mcp: unknown flag '--bogus'"),
+        (vec!["import", "--bogus"], "import: unknown flag '--bogus'"),
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        assert!(
+            out.combined().contains(needle),
+            "{args:?} error missing {needle:?}:\n{}",
+            out.combined()
+        );
+    }
+
+    // Extra stray positional arguments are rejected, not ignored.
+    for args in [
+        vec!["search", "math", "extra"],
+        vec!["inspect", "extra"],
+        vec!["skill", "extra"],
+        vec!["mcp", "extra"],
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+    }
+
+    // USAGE and SKILL_TEXT document `return <value>;` semantics,
+    // the stdin/`--file` code sources, and the default guest limits.
+    let skill = run_cli(&state_dir, &["skill"]);
+    assert!(skill.success, "skill failed: {}", skill.combined());
+    for needle in [
+        "return <value>;",
+        "expression-only scripts",
+        "return `null`",
+        "codemode execute -",
+        "--file <path>",
+        "2s wall time",
+        "32 MiB",
+        "100 tool calls",
+    ] {
+        assert!(
+            skill.stdout.contains(needle),
+            "skill missing {needle:?}:\n{}",
+            skill.stdout
+        );
+    }
+    let top_help = run_cli(&state_dir, &["--help"]);
+    assert!(top_help.success, "--help failed: {}", top_help.combined());
+    for needle in [
+        "return <value>;",
+        "2s",
+        "32 MiB",
+        "100 tool calls",
+        "--file <path>",
+    ] {
+        assert!(
+            top_help.stdout.contains(needle),
+            "USAGE missing {needle:?}:\n{}",
+            top_help.stdout
+        );
+    }
+}
+
+#[test]
+fn readonly_commands_do_not_create_state_dir() {
+    let scratch = TempDir::new("readonly-nocreate");
+    // Deliberately never created: every command below points at it.
+    let state_dir = scratch.path().join("fresh-state");
+    assert!(!state_dir.exists());
+    let check_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/policy/read-only");
+
+    for args in [
+        vec!["search", "math"],
+        vec!["search"],
+        vec!["inspect"],
+        vec!["inspect", "--pretty"],
+        vec!["execute", "return 1;"],
+        vec!["plugin", "list"],
+        vec!["plugin", "list", "--available"],
+        vec!["plugin", "check", check_dir.to_str().unwrap()],
+        vec!["skill"],
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} failed: {}", out.combined());
+        assert!(
+            !state_dir.exists(),
+            "{args:?} created the state dir on a read-only command"
+        );
+    }
+    // `execute -` (stdin) is read-only here too.
+    let stdin = run_cli_stdin(&state_dir, &["execute", "-"], "return 1;");
+    assert!(stdin.success, "execute - failed: {}", stdin.combined());
+    assert!(
+        !state_dir.exists(),
+        "execute - created the state dir on a read-only command"
+    );
+
+    // Writing commands DO create it: `import` first…
+    let config_path = scratch.path().join("client-config.json");
+    fs::write(
+        &config_path,
+        r#"{"mcpServers": {"dummy": {"command": "sh", "args": ["-c", "true"]}}}"#,
+    )
+    .unwrap();
+    let imported = run_cli(&state_dir, &["import", config_path.to_str().unwrap()]);
+    assert!(imported.success, "import failed: {}", imported.combined());
+    assert!(state_dir.exists(), "import must create the state dir");
+    assert!(state_dir.join("servers.json").is_file());
+
+    // …and `plugin install` on a fresh state dir.
+    let install_state = scratch.path().join("fresh-install-state");
+    assert!(!install_state.exists());
+    let installed = run_cli(
+        &install_state,
+        &["plugin", "install", check_dir.to_str().unwrap()],
+    );
+    assert!(
+        installed.success,
+        "install failed: {}",
+        installed.combined()
+    );
+    assert!(
+        install_state.exists(),
+        "plugin install must create the state dir"
+    );
+    let removed = run_cli(&install_state, &["plugin", "remove", "policy/read-only"]);
+    assert!(removed.success, "remove failed: {}", removed.combined());
+    assert!(install_state.exists());
 }

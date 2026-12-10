@@ -74,7 +74,7 @@ prints the command list.
 | Command | What it does |
 |---|---|
 | `search [query]` | Search tool name/description by substring (no query / empty query = all tools). Prints `{tools: [...]}` JSON. |
-| `execute <code> [--lang js]` | Run JavaScript in the sandbox. Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
+| `execute <code>\|-\|--file <path> [-f <path>] [--lang js]` | Run JavaScript in the sandbox. Code is one argument, `-` (stdin), or `--file <path>` / `-f <path>` (not both). Prints the ScriptResult JSON (below). A script failure is reported in the envelope (`ok: false`), not as a CLI failure. |
 | `import <path>` | Import downstream stdio MCP servers from a client config into `<state-dir>/servers.json` (see "Downstream stdio MCP servers" below). |
 | `inspect [--pretty]` | Print the runtime snapshot JSON (indented with `--pretty`): active plugins, every slot with its grants and layer chain, and admission history. |
 | `mcp` | Run the stdio JSON-RPC MCP server (next-but-one section). |
@@ -97,6 +97,14 @@ keys: `{ok, value, logs, error, stats: {duration_ms, tool_calls}}`.
 `value` is the script's returned JSON (or `null` on failure), `logs`
 collects `console.log/warn/error` lines, and `error` is a string or
 `null`.
+
+Scripts produce a value only via an explicit `return <value>;` —
+expression-only scripts (no `return`) return `null`. Longer scripts
+can come from stdin or a file instead of one shell argument:
+`printf 'return 1;' | codemode execute -`, or
+`codemode execute --file script.js` (alias `-f script.js`); passing
+both inline code and `--file` is an error. Default guest limits are
+2s wall time, 32 MiB memory, and 100 tool calls per script.
 
 ## The demo tools guests can call (`--demo`)
 

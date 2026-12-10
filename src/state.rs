@@ -150,7 +150,11 @@ fn plugin_path_in(base_dir: &Path, name: &OverlayName) -> PathBuf {
     path.with_extension("json")
 }
 
-fn ensure_layout(state: &Path) -> Result<(), String> {
+/// Create `<state-dir>` (and `plugins/`) if needed. Only the
+/// writing commands may call this (`plugin install`, and indirectly
+/// `import` / `plugin remove` via the store helpers below):
+/// read-only startup must never dirty the working directory.
+pub fn ensure_layout(state: &Path) -> Result<(), String> {
     fs::create_dir_all(state)
         .map_err(|error| format!("cannot create state dir {}: {error}", state.display()))?;
     fs::create_dir_all(plugins_dir(state)).map_err(|error| {
@@ -191,6 +195,9 @@ pub fn read_stack(state: &Path) -> Result<Vec<OverlayName>, String> {
 }
 
 pub fn write_stack(state: &Path, names: &[OverlayName]) -> Result<(), String> {
+    // Writing `stack.json` is one of the few operations allowed to
+    // create the state dir (callers: `plugin install` / `remove`).
+    ensure_layout(state)?;
     let file = StackFile {
         active: names.iter().map(|name| name.as_str().to_string()).collect(),
     };
@@ -260,6 +267,11 @@ pub fn persist_overlay(state: &Path, plugin: &Overlay) -> Result<(), String> {
 /// Best-effort append to `history.jsonl`. Auxiliary: a failed append
 /// never changes a command outcome.
 pub fn append_history(state: &Path, record: Value) {
+    // Best-effort only when the state dir already exists: never
+    // create it (a read-only command's startup path also lands here).
+    if !state.exists() {
+        return;
+    }
     let Ok(mut line) = serde_json::to_string(&record) else {
         return;
     };
@@ -316,7 +328,13 @@ pub async fn build_runtime_with_registry(
     state: &Path,
     registry: effects::ToolRegistry,
 ) -> Result<Arc<Runtime>, String> {
-    ensure_layout(state)?;
+    // No `ensure_layout`: building a runtime is a read-only startup
+    // path (`search`, `inspect`, `plugin list`/`check`, `execute`),
+    // so a missing state dir simply means an empty stack / no
+    // downstream servers — it must not be created on disk here.
+    // Only the writing commands create it (`import` via
+    // `save_downstream_servers`, `plugin install`/`remove` via
+    // `ensure_layout` / `write_stack` / `persist_overlay`).
     let active_names = read_stack(state)?;
     // Downstream stdio servers from servers.json attach lazily:
     // nothing spawns until a catalog/call (or the guest mcp proxy
