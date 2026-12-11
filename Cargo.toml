@@ -4,8 +4,8 @@ version = "0.3.2"
 edition = "2021"
 
 [dependencies]
-clay-core = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.2" }
-clay-isolate-quickjs = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.2" }
+clay-core = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.3" }
+clay-isolate-quickjs = { git = "https://github.com/orkestrate-dot-space/clay.git", tag = "v0.0.3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Host executor for the async Runtime/isolate APIs (multi-thread

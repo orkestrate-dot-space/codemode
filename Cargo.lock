@@ -121,7 +121,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "clay-core"
 version = "0.1.0"
-source = "git+https://github.com/orkestrate-dot-space/clay.git?tag=v0.0.2#1f2798f7d863aa1c7fdbf9f8d305b9206cdbefc5"
+source = "git+https://github.com/orkestrate-dot-space/clay.git?tag=v0.0.3#c88151e1ca2142fb69f84e112935b64f7c740635"
 dependencies = [
  "jsonschema",
  "semver",
@@ -134,7 +134,7 @@ dependencies = [
 [[package]]
 name = "clay-isolate-quickjs"
 version = "0.1.0"
-source = "git+https://github.com/orkestrate-dot-space/clay.git?tag=v0.0.2#1f2798f7d863aa1c7fdbf9f8d305b9206cdbefc5"
+source = "git+https://github.com/orkestrate-dot-space/clay.git?tag=v0.0.3#c88151e1ca2142fb69f84e112935b64f7c740635"
 dependencies = [
  "clay-core",
  "rquickjs",

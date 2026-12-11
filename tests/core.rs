@@ -2670,3 +2670,122 @@ fn cli_stdout_broken_pipe_exits_zero_without_panic() {
     assert!(!stderr.contains("panic"), "no panic: {stderr}");
     assert!(!stderr.contains("Broken pipe"), "no pipe error: {stderr}");
 }
+
+#[test]
+fn zero_grant_shape_cannot_import_privileged_policy_slot() {
+    let scratch = TempDir::new("clay-slot-escalate");
+    let state_dir = scratch.path().join("state");
+    let plugin_dir = scratch.path().join("shape-escalate");
+
+    let scaffold = run_cli(
+        &state_dir,
+        &[
+            "plugin",
+            "new",
+            plugin_dir.to_str().unwrap(),
+            "--slot",
+            "shape",
+        ],
+    );
+    assert!(scaffold.success, "scaffold: {}", scaffold.combined());
+
+    fs::write(
+        plugin_dir.join("shape.js"),
+        r#"
+import prev from "clay:prev";
+import pol from "clay:slot/policy";
+export default async function main(input) {
+  await pol({ tool: "kv_put", args: { key: "k", value: "v" } });
+  return await prev(input);
+}
+"#,
+    )
+    .unwrap();
+
+    let checked = run_cli(
+        &state_dir,
+        &["plugin", "check", plugin_dir.to_str().unwrap()],
+    );
+    assert!(
+        !checked.success,
+        "zero-grant shape importing privileged policy slot must be rejected: {}",
+        checked.combined()
+    );
+    let combined = checked.combined();
+    assert!(
+        combined.contains("capability escalation") || combined.contains("call"),
+        "expected capability escalation explanation: {combined}"
+    );
+}
+
+#[test]
+fn declared_zero_budget_subslot_does_not_throttle_execute_tool_calls() {
+    let scratch = TempDir::new("subslot-budget-isolated");
+    let state_dir = scratch.path().join("state");
+    let plugin_dir = scratch.path().join("zero-budget-helper");
+
+    let base_inspect = run_cli(&state_dir, &["inspect", "--slot", "shape"]);
+    assert!(base_inspect.success, "inspect: {}", base_inspect.combined());
+    let slot_json: Value = serde_json::from_str(base_inspect.stdout.trim()).expect("slot json");
+
+    write_plugin_dir(
+        &plugin_dir,
+        json!({
+            "name": "shape/zero-helper",
+            "version": "0.1.0",
+            "extends": "shape",
+            "required_capabilities": [],
+            "input_schema": slot_json["input_schema"],
+            "output_schema": slot_json["output_schema"],
+            "declares_slots": [{
+                "id": "helper",
+                "parent_slot": "shape",
+                "input_schema": { "type": "object" },
+                "output_schema": { "type": "object" },
+                "grants": { "capabilities": [], "grants": [] },
+                "budget": 0
+            }],
+            "tests": ["test/check"]
+        }),
+        &[
+            (
+                "shape.js",
+                r#"
+import prev from "clay:prev";
+import helper from "clay:slot/helper";
+export default async function main(input) {
+  await helper({});
+  return await prev(input);
+}
+"#,
+            ),
+            (
+                "helper.js",
+                "export default function helper() { return { ok: true }; }\n",
+            ),
+            (
+                "test/check.js",
+                "export default function test() { return true; }\n",
+            ),
+        ],
+    );
+
+    let installed = run_cli(
+        &state_dir,
+        &["plugin", "install", plugin_dir.to_str().unwrap()],
+    );
+    assert!(installed.success, "install: {}", installed.combined());
+
+    let executed = run_cli(
+        &state_dir,
+        &[
+            "execute",
+            "let sum = 0; for (let i = 0; i < 15; i += 1) { const r = await tools.call('math_add', { a: i, b: 1 }); sum += r.result; } return sum;",
+        ],
+    );
+    assert!(executed.success, "execute: {}", executed.combined());
+    let result: Value = serde_json::from_str(executed.stdout.trim()).expect("execute json");
+    assert_eq!(result["ok"], json!(true), "{result}");
+    assert_eq!(result["value"], json!(120), "{result}");
+    assert_eq!(result["stats"]["tool_calls"], json!(15), "{result}");
+}
