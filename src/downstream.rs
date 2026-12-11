@@ -66,7 +66,21 @@ pub struct ImportedServers {
 /// untouched, as do unmatched braces. The result must never be
 /// persisted or returned to guest/catalog/inspect surfaces.
 pub fn expand_placeholders(value: &str) -> String {
-    fn expand_at(out: &mut String, after: &str) -> Option<usize> {
+    expand_placeholders_reporting_missing(value, &mut |_| {})
+}
+
+/// Like [`expand_placeholders`], but invokes `on_missing` with the
+/// variable name for every placeholder whose variable is unset in
+/// the host environment (the placeholder still expands to empty).
+fn expand_placeholders_reporting_missing<F: FnMut(&str)>(
+    value: &str,
+    on_missing: &mut F,
+) -> String {
+    fn expand_at<F: FnMut(&str)>(
+        out: &mut String,
+        after: &str,
+        on_missing: &mut F,
+    ) -> Option<usize> {
         let end = after.find('}')?;
         let name = &after[..end];
         let valid = !name.is_empty()
@@ -80,7 +94,10 @@ pub fn expand_placeholders(value: &str) -> String {
         if !valid {
             return None;
         }
-        out.push_str(&std::env::var(name).unwrap_or_default());
+        match std::env::var(name) {
+            Ok(expanded) => out.push_str(&expanded),
+            Err(_) => on_missing(name),
+        }
         Some(end + 1)
     }
     let mut out = String::with_capacity(value.len());
@@ -88,10 +105,10 @@ pub fn expand_placeholders(value: &str) -> String {
     while !rest.is_empty() {
         let expanded = rest
             .strip_prefix("${")
-            .and_then(|after| expand_at(&mut out, after))
+            .and_then(|after| expand_at(&mut out, after, on_missing))
             .or_else(|| {
                 rest.strip_prefix("{env:")
-                    .and_then(|after| expand_at(&mut out, after))
+                    .and_then(|after| expand_at(&mut out, after, on_missing))
             });
         if let Some(consumed) = expanded {
             // `consumed` counts from just after the "${" / "{env:"
@@ -412,18 +429,48 @@ async fn connect(inner: &mut PoolInner, server: &str) -> Result<Vec<ToolDescript
     Ok(descriptors)
 }
 
+/// Expand `${VAR}` / `{env:VAR}` placeholders in a server's `args`
+/// (host memory only, at spawn time), warning on stderr for every
+/// placeholder that references an unset environment variable — the
+/// same never-silent treatment `env` values get below, so a missing
+/// variable in an arg (e.g. a token flag) cannot look like an
+/// empty-but-valid value downstream.
+fn expand_args_with_missing_warnings(server: &str, args: &[String]) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            expand_placeholders_reporting_missing(arg, &mut |var| {
+                eprintln!(
+                    "warning: downstream server '{server}' arg #{index} references unset environment variable '{var}'"
+                );
+            })
+        })
+        .collect()
+}
+
 async fn spawn_connected(server: &str, def: &DownstreamServerDef) -> Result<Connection, String> {
     // Expansion happens here, in host memory, at spawn time only.
     let command = expand_placeholders(&def.command);
-    let args: Vec<String> = def
-        .args
-        .iter()
-        .map(|arg| expand_placeholders(arg))
-        .collect();
+    let args = expand_args_with_missing_warnings(server, &def.args);
     let env: Vec<(String, String)> = def
         .env
         .iter()
-        .map(|(key, value)| (expand_placeholders(key), expand_placeholders(value)))
+        .map(|(key, value)| {
+            // Warn (never silently) when an env placeholder references
+            // an unset host variable: missing auth config must not
+            // look like an empty-but-valid secret downstream.
+            let expanded_key = expand_placeholders_reporting_missing(key, &mut |var| {
+                eprintln!(
+                    "warning: downstream server '{server}' env '{key}' references unset environment variable '{var}'"
+                );
+            });
+            let expanded_value = expand_placeholders_reporting_missing(value, &mut |var| {
+                eprintln!(
+                    "warning: downstream server '{server}' env '{key}' references unset environment variable '{var}'"
+                );
+            });
+            (expanded_key, expanded_value)
+        })
         .collect();
     let mut process = Command::new(&command)
         .args(&args)
@@ -666,6 +713,26 @@ mod tests {
     }
 
     #[test]
+    fn reporting_missing_env_expansion_reports_unset_vars() {
+        std::env::set_var("CODEMODE_TEST_EXPAND_A", "alpha");
+        std::env::remove_var("CODEMODE_TEST_EXPAND_MISSING_XYZ");
+        let mut missing: Vec<String> = Vec::new();
+        let expanded = expand_placeholders_reporting_missing(
+            "${CODEMODE_TEST_EXPAND_A}-${CODEMODE_TEST_EXPAND_MISSING_XYZ}-{env:CODEMODE_TEST_EXPAND_MISSING_XYZ}",
+            &mut |var| missing.push(var.to_string()),
+        );
+        assert_eq!(expanded, "alpha--");
+        assert_eq!(
+            missing,
+            [
+                "CODEMODE_TEST_EXPAND_MISSING_XYZ".to_string(),
+                "CODEMODE_TEST_EXPAND_MISSING_XYZ".to_string()
+            ]
+        );
+        std::env::remove_var("CODEMODE_TEST_EXPAND_A");
+    }
+
+    #[test]
     fn import_parses_skips_and_preserves_placeholders() {
         let text = r##"{
           "mcpServers": {
@@ -702,6 +769,27 @@ mod tests {
             .notices
             .iter()
             .any(|n| n.contains("skipping codemode server 'codemode'")));
+    }
+
+    #[test]
+    fn arg_expansion_reports_missing_vars_like_env_expansion() {
+        // Args expand through the same reporting helper as `env`:
+        // set vars expand, unset vars expand to empty (and the spawn
+        // path that calls this helper prints the
+        // `arg #<i> references unset environment variable` warning —
+        // asserted end-to-end on stderr in tests/core.rs).
+        std::env::set_var("CODEMODE_TEST_ARG_EXPAND_A", "alpha");
+        std::env::remove_var("CODEMODE_TEST_EXPAND_MISSING_XYZ");
+        let expanded = expand_args_with_missing_warnings(
+            "dummy",
+            &[
+                "--token=${CODEMODE_TEST_ARG_EXPAND_A}".to_string(),
+                "${CODEMODE_TEST_EXPAND_MISSING_XYZ}".to_string(),
+                "plain".to_string(),
+            ],
+        );
+        assert_eq!(expanded, ["--token=alpha", "", "plain"]);
+        std::env::remove_var("CODEMODE_TEST_ARG_EXPAND_A");
     }
 
     #[test]

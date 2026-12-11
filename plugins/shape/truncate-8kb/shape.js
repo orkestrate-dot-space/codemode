@@ -18,9 +18,16 @@ const LIMIT = 8192;
 function scrubSecrets(text) {
   return String(text)
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-[REDACTED]")
+    .replace(/\bsk_live_[A-Za-z0-9_]{8,}/g, "sk_live_[REDACTED]")
+    .replace(/\bsk_test_[A-Za-z0-9_]{8,}/g, "sk_test_[REDACTED]")
     .replace(/\bgho_[A-Za-z0-9_]{8,}/g, "gho_[REDACTED]")
     .replace(/\bghp_[A-Za-z0-9_]{8,}/g, "ghp_[REDACTED]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=:-]{8,}/gi, "Bearer [REDACTED]");
+    .replace(/\bAKIA[0-9A-Z]{16}/g, "AKIA[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=:-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(
+      /\b(secret|password|api[-_]?key|token)(\s*[:=]\s*)[^\s,'";}{]{3,}/gi,
+      "$1$2[REDACTED]"
+    );
 }
 
 function truncateText(text) {

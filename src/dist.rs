@@ -568,6 +568,56 @@ fn scaffold_slot_js(slot: &str) -> String {
         .to_string()
 }
 
+/// Slot module for a scaffolded `replaces` plugin: no `clay:prev`
+/// (there is no previous layer to chain through — this plugin *is*
+/// the slot). It calls the slot's own effect directly (`effects.*`),
+/// except `shape`, which holds no grants and just normalizes the
+/// ScriptResult envelope like the base layer.
+fn scaffold_slot_js_replaces(slot: &str) -> String {
+    match slot {
+        "discover" => {
+            "export default async function main(input, effects) {\n\
+             \x20 const tools = await effects.catalog({ query: input.query });\n\
+             \x20 const list = Array.isArray(tools) ? tools : [];\n\
+             \x20 return { tools: list.filter((tool) => tool !== null && typeof tool === \"object\") };\n\
+             }\n"
+                .to_string()
+        }
+        "execute" => {
+            "export default async function main(input, effects) {\n\
+             \x20 const language = input.language === undefined || input.language === null ? \"js\" : input.language;\n\
+             \x20 return await effects.run_script({ language: language, code: input.code });\n\
+             }\n"
+                .to_string()
+        }
+        "policy" => {
+            "export default async function main(input, effects) {\n\
+             \x20 const args = input.args === undefined ? null : input.args;\n\
+             \x20 return await effects.call({ tool: input.tool, args: args });\n\
+             }\n"
+                .to_string()
+        }
+        "shape" => {
+            "export default function main(input, effects) {\n\
+             \x20 const result = input && typeof input === \"object\" ? input : {};\n\
+             \x20 const stats = result.stats && typeof result.stats === \"object\" ? result.stats : {};\n\
+             \x20 return {\n\
+             \x20   ok: Boolean(result.ok),\n\
+             \x20   value: result.value === undefined ? null : result.value,\n\
+             \x20   logs: Array.isArray(result.logs) ? result.logs : [],\n\
+             \x20   error: result.error === undefined ? null : result.error,\n\
+             \x20   stats: {\n\
+             \x20     duration_ms: typeof stats.duration_ms === \"number\" ? stats.duration_ms : 0,\n\
+             \x20     tool_calls: typeof stats.tool_calls === \"number\" ? stats.tool_calls : 0\n\
+             \x20   }\n\
+             \x20 };\n\
+             }\n"
+                .to_string()
+        }
+        _ => scaffold_slot_js(slot),
+    }
+}
+
 /// The declared admission test shipped with a scaffolded plugin. It
 /// calls the slot head through `clay:prev`; at admission the effects
 /// are Clay's mock fork (handlers stubbed to return `null`), so the
@@ -576,7 +626,15 @@ fn scaffold_slot_js(slot: &str) -> String {
 /// `execute` layer feeds the (mock-`null`) `run_script` result into
 /// `shape`, whose schema then rejects it, so its test only checks
 /// that the composed entry point loaded as a function.
+#[cfg(test)]
 fn scaffold_test_js(slot: &str) -> String {
+    scaffold_test_js_with_mode(slot, false)
+}
+
+/// Like [`scaffold_test_js`], but a `replaces` plugin is the slot
+/// head itself — there is no previous layer — so its test comment
+/// must not claim it calls the head `(through clay:prev)`.
+fn scaffold_test_js_with_mode(slot: &str, replaces: bool) -> String {
     let (body, extra_comment) = match slot {
         "discover" => (
             "  const out = await discover({ query: \"\" }, effects);\n\
@@ -604,9 +662,10 @@ fn scaffold_test_js(slot: &str) -> String {
         ),
         _ => ("  return true;", ""),
     };
+    let via_prev = if replaces { "" } else { " (through clay:prev)" };
     format!(
         "// Declared admission test for a scaffolded {slot} plugin.\n\
-         // Calls the head {slot} layer (through clay:prev); admission runs it\n\
+         // Calls the head {slot} layer{via_prev}; admission runs it\n\
          // with mock effects, so it checks completion/envelope shape only.\n\
          {extra_comment}import {slot} from \"{slot}\";\n\
          \n\
@@ -626,6 +685,19 @@ pub fn scaffold_plugin(
     slot: &str,
     name_override: Option<&str>,
 ) -> Result<String, String> {
+    scaffold_plugin_with_mode(dir, slot, name_override, false)
+}
+
+/// Like [`scaffold_plugin`], but with `replaces: true` the manifest
+/// declares `replaces: <slot>` instead of `extends: <slot>` and the
+/// slot module is scaffolded without `clay:prev` (it calls the
+/// slot's effect directly, or normalizes the envelope for `shape`).
+pub fn scaffold_plugin_with_mode(
+    dir: &Path,
+    slot: &str,
+    name_override: Option<&str>,
+    replaces: bool,
+) -> Result<String, String> {
     let (input_schema, output_schema, required_capabilities) = slot_manifest_pieces(slot)?;
     let name = derive_plugin_name(dir, slot, name_override)?;
     let manifest_path = dir.join("manifest.json");
@@ -641,22 +713,31 @@ pub fn scaffold_plugin(
     }
     fs::create_dir_all(dir.join("test"))
         .map_err(|error| format!("cannot create plugin directory {}: {error}", dir.display()))?;
-    let manifest = json!({
+    let mut manifest = json!({
         "name": name,
         "version": "0.1.0",
-        "extends": slot,
         "required_capabilities": required_capabilities,
         "input_schema": input_schema,
         "output_schema": output_schema,
         "tests": ["test/check"],
     });
+    if replaces {
+        manifest["replaces"] = json!(slot);
+    } else {
+        manifest["extends"] = json!(slot);
+    }
     let manifest_text = serde_json::to_string_pretty(&manifest)
         .map_err(|error| format!("failed to serialize manifest: {error}"))?;
     fs::write(&manifest_path, format!("{manifest_text}\n"))
         .map_err(|error| format!("cannot write {}: {error}", manifest_path.display()))?;
-    fs::write(&slot_path, scaffold_slot_js(slot))
+    let slot_js = if replaces {
+        scaffold_slot_js_replaces(slot)
+    } else {
+        scaffold_slot_js(slot)
+    };
+    fs::write(&slot_path, slot_js)
         .map_err(|error| format!("cannot write {}: {error}", slot_path.display()))?;
-    fs::write(&test_path, scaffold_test_js(slot))
+    fs::write(&test_path, scaffold_test_js_with_mode(slot, replaces))
         .map_err(|error| format!("cannot write {}: {error}", test_path.display()))?;
     Ok(name)
 }
@@ -885,6 +966,43 @@ mod tests {
             assert!(
                 test_js.contains("export default async function test"),
                 "{test_js}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaffold_replaces_js_has_no_clay_prev_and_calls_effects_directly() {
+        for slot in SLOTS {
+            let js = scaffold_slot_js_replaces(slot);
+            assert!(!js.contains("clay:prev"), "{slot} replaces js: {js}");
+            assert!(!js.contains("clay:slot/"), "{slot} replaces js: {js}");
+        }
+        assert!(scaffold_slot_js_replaces("discover")
+            .contains("effects.catalog({ query: input.query })"));
+        assert!(scaffold_slot_js_replaces("policy")
+            .contains("effects.call({ tool: input.tool, args: args })"));
+        assert!(scaffold_slot_js_replaces("execute")
+            .contains("effects.run_script({ language: language, code: input.code })"));
+        // shape holds no grants: the replaces scaffold normalizes
+        // the envelope without calling any effect.
+        let shape_js = scaffold_slot_js_replaces("shape");
+        assert!(!shape_js.contains("effects."), "{shape_js}");
+        assert!(shape_js.contains("duration_ms"), "{shape_js}");
+    }
+
+    #[test]
+    fn scaffold_replaces_test_js_does_not_claim_clay_prev() {
+        for slot in SLOTS {
+            let test_js = scaffold_test_js_with_mode(slot, true);
+            assert!(
+                !test_js.contains("(through clay:prev)"),
+                "{slot} replaces test must not claim clay:prev: {test_js}"
+            );
+            assert!(!test_js.contains("clay:prev"), "{slot}: {test_js}");
+            let extends_js = scaffold_test_js_with_mode(slot, false);
+            assert!(
+                extends_js.contains("(through clay:prev)"),
+                "{slot} extends test keeps the clay:prev note: {extends_js}"
             );
         }
     }

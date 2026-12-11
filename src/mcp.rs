@@ -4,7 +4,8 @@
 //! `tools/call` (plus `ping`). Exposes two MCP tools:
 //!
 //! - `search(query)` — invokes the `discover` slot.
-//! - `execute(code, language?)` — invokes the `execute` slot.
+//! - `execute(code, language?)` (`lang` is accepted as a fallback
+//!   alias for `language`) — invokes the `execute` slot.
 //!
 //! Tool-call results carry both the MCP `content` text form (the
 //! JSON-encoded slot result) and `structuredContent` (the result
@@ -41,7 +42,8 @@ fn tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "code": {"type": "string"},
-                        "language": {"type": "string"}
+                        "language": {"type": "string"},
+                        "lang": {"type": "string"}
                     },
                     "required": ["code"],
                     "additionalProperties": false
@@ -148,6 +150,7 @@ async fn call_tool(runtime: &Runtime, name: &str, arguments: &Value) -> Result<V
             let language = arguments
                 .get("language")
                 .and_then(Value::as_str)
+                .or_else(|| arguments.get("lang").and_then(Value::as_str))
                 .unwrap_or("js");
             let result = runtime
                 .invoke(
@@ -206,4 +209,89 @@ async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<(),
         .flush()
         .await
         .map_err(|error| format!("failed to flush MCP response: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_runtime() -> Arc<Runtime> {
+        crate::state::build_in_memory_runtime(crate::effects::ToolRegistry::with_builtins())
+            .await
+            .expect("runtime builds")
+    }
+
+    async fn call_execute(runtime: &Runtime, arguments: Value) -> Value {
+        let response = handle_message(
+            runtime,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "execute", "arguments": arguments}
+            }),
+        )
+        .await
+        .expect("tools/call gets a response");
+        response["result"].clone()
+    }
+
+    #[test]
+    fn execute_tool_schema_allows_lang_alongside_language() {
+        let listed = tools_list();
+        let execute = &listed["tools"][1];
+        assert_eq!(execute["name"], json!("execute"));
+        assert_eq!(
+            execute["inputSchema"]["properties"]["code"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            execute["inputSchema"]["properties"]["language"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            execute["inputSchema"]["properties"]["lang"]["type"],
+            json!("string"),
+            "optional lang alias must be in the schema (additionalProperties is false): {execute}"
+        );
+        assert_eq!(execute["inputSchema"]["required"], json!(["code"]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn execute_lang_python_is_unsupported_not_silently_js() {
+        let runtime = test_runtime().await;
+        // `{code, lang}` (no `language`) must reach the execute slot
+        // as the requested language, so an unsupported one yields the
+        // `isError: true` unsupported-language envelope instead of
+        // silently running the code as JavaScript.
+        let result = call_execute(&runtime, json!({"code": "return 1;", "lang": "python"})).await;
+        assert_eq!(result["isError"], json!(true), "lang=python: {result}");
+        assert_eq!(result["structuredContent"]["ok"], json!(false), "{result}");
+        let error = result["structuredContent"]["error"]
+            .as_str()
+            .expect("unsupported-language error");
+        assert!(
+            error.contains("unsupported language") && error.contains("python"),
+            "unsupported-language envelope: {error}"
+        );
+
+        // The long `language` spelling keeps working the same way.
+        let result =
+            call_execute(&runtime, json!({"code": "return 1;", "language": "python"})).await;
+        assert_eq!(result["isError"], json!(true), "language=python: {result}");
+        assert_eq!(result["structuredContent"]["ok"], json!(false), "{result}");
+
+        // `lang` is only a fallback: a supported `lang` runs, and an
+        // explicit `language` wins over a bogus `lang`.
+        let result = call_execute(&runtime, json!({"code": "return 7;", "lang": "js"})).await;
+        assert_eq!(result["isError"], json!(false), "lang=js: {result}");
+        assert_eq!(result["structuredContent"]["value"], json!(7), "{result}");
+        let result = call_execute(
+            &runtime,
+            json!({"code": "return 8;", "language": "js", "lang": "python"}),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(false), "language wins: {result}");
+        assert_eq!(result["structuredContent"]["value"], json!(8), "{result}");
+    }
 }

@@ -35,6 +35,52 @@ use crate::{base, effects};
 
 pub const DEFAULT_STATE_DIR: &str = "./.clay-codemode";
 
+/// `codemode [--state-dir <path>] plugin remove <name>` remedy command
+/// for startup re-admission failures: the `--state-dir` fragment is
+/// included only for a non-default state dir, so the hint always
+/// points at the stack that actually failed.
+fn plugin_remove_command(state: &Path, name: &OverlayName) -> String {
+    let is_default = state == Path::new(DEFAULT_STATE_DIR)
+        || state.to_string_lossy() == DEFAULT_STATE_DIR
+        || state.to_string_lossy() == ".clay-codemode";
+    if is_default {
+        format!("codemode plugin remove {name}")
+    } else {
+        format!(
+            "codemode --state-dir {} plugin remove {name}",
+            state.display()
+        )
+    }
+}
+
+fn is_default_state_dir(state: &Path) -> bool {
+    state == Path::new(DEFAULT_STATE_DIR)
+        || state.to_string_lossy() == DEFAULT_STATE_DIR
+        || state.to_string_lossy() == ".clay-codemode"
+}
+
+/// `codemode [--state-dir <path>] servers reset` remedy command for a
+/// corrupt `servers.json`: `--state-dir` is included only for a
+/// non-default state dir, so the hint always points at the file that
+/// actually failed.
+fn servers_reset_command(state: &Path) -> String {
+    if is_default_state_dir(state) {
+        "codemode servers reset".to_string()
+    } else {
+        format!("codemode --state-dir {} servers reset", state.display())
+    }
+}
+
+/// `codemode [--state-dir <path>] plugin reset` remedy command for a
+/// corrupt `stack.json` (see [`servers_reset_command`]).
+fn plugin_reset_command(state: &Path) -> String {
+    if is_default_state_dir(state) {
+        "codemode plugin reset".to_string()
+    } else {
+        format!("codemode --state-dir {} plugin reset", state.display())
+    }
+}
+
 /// On-disk active stack: plugin names in activation order.
 #[derive(Serialize, Deserialize)]
 struct StackFile {
@@ -89,15 +135,49 @@ pub fn load_downstream_servers(
     }
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read servers file {}: {error}", path.display()))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("servers file {} is corrupt: {error}", path.display()))?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "servers file {} is corrupt: {error}; reset or delete {} (e.g. '{{}}') and re-run 'codemode import <config>' (or run 'codemode [--state-dir <path>] servers reset' — with this state dir: '{}')",
+            path.display(),
+            path.display(),
+            servers_reset_command(state)
+        )
+    })?;
     let defs_value = value
         .get("mcpServers")
         .filter(|candidate| candidate.is_object())
         .cloned()
         .unwrap_or(value);
-    serde_json::from_value(defs_value)
-        .map_err(|error| format!("servers file {} is corrupt: {error}", path.display()))
+    serde_json::from_value(defs_value).map_err(|error| {
+        format!(
+            "servers file {} is corrupt: {error}; reset or delete {} (e.g. '{{}}') and re-run 'codemode import <config>' (or run 'codemode [--state-dir <path>] servers reset' — with this state dir: '{}')",
+            path.display(),
+            path.display(),
+            servers_reset_command(state)
+        )
+    })
+}
+
+/// Remove one downstream server from `<state-dir>/servers.json` and
+/// write the updated map back. Returns `Ok(true)` when the server was
+/// present (and removed), `Ok(false)` when it was not configured —
+/// in that case the file (and the state dir) is left untouched.
+/// Placeholders stay unexpanded: this only edits the persisted map.
+pub fn remove_downstream_server(state: &Path, name: &str) -> Result<bool, String> {
+    let mut servers = load_downstream_servers(state)?;
+    if servers.remove(name).is_none() {
+        return Ok(false);
+    }
+    save_downstream_servers(state, &servers)?;
+    Ok(true)
+}
+
+/// Reset `<state-dir>/servers.json` to `{}` (the `servers reset`
+/// recovery command): overwrites the file whether it is corrupt,
+/// present, or missing, so a corrupt servers file can never brick
+/// startup with no in-band way out.
+pub fn reset_downstream_servers(state: &Path) -> Result<(), String> {
+    save_downstream_servers(state, &BTreeMap::new())
 }
 
 pub fn save_downstream_servers(
@@ -175,18 +255,21 @@ pub fn read_stack(state: &Path) -> Result<Vec<OverlayName>, String> {
         .map_err(|error| format!("cannot read stack file {}: {error}", path.display()))?;
     let file: StackFile = serde_json::from_str(&text).map_err(|error| {
         format!(
-            "stack file {} is corrupt: {error}; reset or edit {} to '{}'",
+            "stack file {} is corrupt: {error}; reset or edit {} to '{}' (or run 'codemode [--state-dir <path>] plugin reset' — with this state dir: '{}')",
             path.display(),
             path.display(),
-            "{\"active\":[]}"
+            "{\"active\":[]}",
+            plugin_reset_command(state)
         )
     })?;
     let mut names = Vec::with_capacity(file.active.len());
     for raw in file.active {
         let name = OverlayName::new(&raw).map_err(|error| {
             format!(
-                "stack file {} holds an invalid plugin name '{raw}': {error}",
-                path.display()
+                "stack file {} holds an invalid plugin name '{raw}': {error}; reset {} or run 'codemode [--state-dir <path>] plugin reset' (or '{}')",
+                path.display(),
+                path.display(),
+                plugin_reset_command(state)
             )
         })?;
         names.push(name);
@@ -205,6 +288,15 @@ pub fn write_stack(state: &Path, names: &[OverlayName]) -> Result<(), String> {
         .map_err(|error| format!("failed to serialize stack: {error}"))?;
     fs::write(stack_path(state), format!("{text}\n"))
         .map_err(|error| format!("cannot write stack file: {error}"))
+}
+
+/// Reset `<state-dir>/stack.json` to `{"active":[]}` (the
+/// `plugin reset` recovery command): overwrites the file whether it
+/// is corrupt, present, or missing, so a corrupt stack file can
+/// never brick startup with no in-band way out. Persisted plugin
+/// files under `plugins/` are left on disk, simply no longer active.
+pub fn reset_stack(state: &Path) -> Result<(), String> {
+    write_stack(state, &[])
 }
 
 /// Recovery path for `plugin remove`: edit `<state-dir>/stack.json`
@@ -346,10 +438,11 @@ pub async fn build_runtime_with_registry(
     let runtime = build_in_memory_runtime(registry).await?;
 
     for name in &active_names {
+        let remove_command = plugin_remove_command(state, name);
         let plugin = load_persisted_overlay(state, name).map_err(|error| {
             format!(
                 "startup re-admission failed: {error}; recovery: \
-                 run 'codemode plugin remove {name}' or edit {}",
+                 run '{remove_command}' or edit {}",
                 stack_path(state).display()
             )
         })?;
@@ -369,21 +462,21 @@ pub async fn build_runtime_with_registry(
             return Err(format!(
                 "startup re-admission of active plugin '{name}' failed; \
                  refusing to run on a tampered or stale persisted stack; recovery: \
-                 run 'codemode plugin remove {name}' or edit {}:\n{detail}",
+                 run '{remove_command}' or edit {}:\n{detail}",
                 stack_path(state).display()
             ));
         }
         let admitted = report.into_admitted().ok_or_else(|| {
             format!(
                 "startup re-admission of '{name}' produced no token; recovery: \
-                 run 'codemode plugin remove {name}' or edit {}",
+                 run '{remove_command}' or edit {}",
                 stack_path(state).display()
             )
         })?;
         runtime.activate(admitted).await.map_err(|error| {
             format!(
                 "startup re-admission of active plugin '{name}' failed to activate: {error}; \
-                 recovery: run 'codemode plugin remove {name}' or edit {}",
+                 recovery: run '{remove_command}' or edit {}",
                 stack_path(state).display()
             )
         })?;
@@ -478,4 +571,103 @@ fn collect_js_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_state(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|dur| dur.as_nanos())
+            .unwrap_or(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "codemode-state-test-{tag}-{}-{nanos}-{counter}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reset_commands_are_state_dir_aware() {
+        assert_eq!(
+            servers_reset_command(Path::new(DEFAULT_STATE_DIR)),
+            "codemode servers reset"
+        );
+        assert_eq!(
+            servers_reset_command(Path::new("/tmp/custom-state")),
+            "codemode --state-dir /tmp/custom-state servers reset"
+        );
+        assert_eq!(
+            plugin_reset_command(Path::new(DEFAULT_STATE_DIR)),
+            "codemode plugin reset"
+        );
+        assert_eq!(
+            plugin_reset_command(Path::new("/tmp/custom-state")),
+            "codemode --state-dir /tmp/custom-state plugin reset"
+        );
+    }
+
+    #[test]
+    fn reset_recovers_corrupt_servers_and_stack_files() {
+        let state = scratch_state("reset-corrupt");
+        // Corrupt files: reset overwrites both, when corrupt or present.
+        fs::write(state.join("servers.json"), "not json {{{ corrupt").unwrap();
+        fs::write(state.join("stack.json"), "not json {{{ corrupt").unwrap();
+        let servers_error = read_stack(&state).unwrap_err();
+        assert!(
+            servers_error.contains("codemode [--state-dir <path>] plugin reset")
+                && servers_error.contains(&plugin_reset_command(&state)),
+            "corrupt stack error mentions plugin reset: {servers_error}"
+        );
+        let servers_error = load_downstream_servers(&state).unwrap_err();
+        assert!(
+            servers_error.contains("codemode [--state-dir <path>] servers reset")
+                && servers_error.contains(&servers_reset_command(&state)),
+            "corrupt servers error mentions servers reset: {servers_error}"
+        );
+
+        reset_downstream_servers(&state).unwrap();
+        assert_eq!(
+            fs::read_to_string(state.join("servers.json"))
+                .unwrap()
+                .trim(),
+            "{}"
+        );
+        assert!(load_downstream_servers(&state).unwrap().is_empty());
+
+        reset_stack(&state).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(state.join("stack.json")).unwrap()).unwrap();
+        assert_eq!(written, json!({"active": []}));
+        assert!(read_stack(&state).unwrap().is_empty());
+
+        // Reset also clears a present (valid) file.
+        fs::write(
+            state.join("servers.json"),
+            r#"{"alpha": {"command": "sh", "args": []}}"#,
+        )
+        .unwrap();
+        reset_downstream_servers(&state).unwrap();
+        assert!(load_downstream_servers(&state).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn remove_command_includes_state_dir_only_when_custom() {
+        let name = OverlayName::new("policy/read-only").unwrap();
+        assert_eq!(
+            plugin_remove_command(Path::new(DEFAULT_STATE_DIR), &name),
+            "codemode plugin remove policy/read-only"
+        );
+        assert_eq!(
+            plugin_remove_command(Path::new("/tmp/custom-state"), &name),
+            "codemode --state-dir /tmp/custom-state plugin remove policy/read-only"
+        );
+    }
 }

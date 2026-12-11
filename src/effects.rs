@@ -340,13 +340,14 @@ impl ToolRegistry {
             .clone()
     }
 
-    /// Case-insensitive substring search over name + description.
-    /// An empty/whitespace query matches every tool.
+    /// Multi-token case-insensitive substring search over name +
+    /// description: a tool matches when *every* whitespace-separated
+    /// token appears in either its name or its description. An
+    /// empty/whitespace query matches every tool.
     pub fn search(&self, query: &str) -> Vec<ToolDescriptor> {
-        let needle = query.trim().to_lowercase();
         self.descriptors()
             .into_iter()
-            .filter(|descriptor| matches_query(descriptor, &needle))
+            .filter(|descriptor| matches_query(descriptor, query))
             .collect()
     }
 
@@ -356,9 +357,8 @@ impl ToolRegistry {
     pub async fn search_async(&self, query: &str) -> Vec<ToolDescriptor> {
         let mut out = self.search(query);
         if let Some(pool) = self.downstream_pool() {
-            let needle = query.trim().to_lowercase();
             for descriptor in pool.descriptors().await {
-                if matches_query(&descriptor, &needle) {
+                if matches_query(&descriptor, query) {
                     out.push(descriptor);
                 }
             }
@@ -404,10 +404,13 @@ impl ToolRegistry {
     }
 }
 
-fn matches_query(descriptor: &ToolDescriptor, needle: &str) -> bool {
-    needle.is_empty()
-        || descriptor.name.to_lowercase().contains(needle)
-        || descriptor.description.to_lowercase().contains(needle)
+fn matches_query(descriptor: &ToolDescriptor, query: &str) -> bool {
+    let name = descriptor.name.to_lowercase();
+    let description = descriptor.description.to_lowercase();
+    query.split_whitespace().all(|token| {
+        let token = token.to_lowercase();
+        name.contains(&token) || description.contains(&token)
+    })
 }
 
 /// Convenience constructor: the built-in demo registry.
@@ -485,15 +488,18 @@ fn call_input_schema() -> Value {
     })
 }
 
-/// `run_script` input schema: `{language, code}`.
+/// `run_script` input schema: `{code, language}` (`lang` is accepted
+/// as an alias for `language`; only `code` is required — the handler
+/// defaults an absent language to `js`).
 fn run_script_input_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "language": {"type": "string"},
+            "lang": {"type": "string"},
             "code": {"type": "string"}
         },
-        "required": ["language", "code"],
+        "required": ["code"],
         "additionalProperties": false
     })
 }
@@ -699,6 +705,22 @@ fn clean_guest_error(raw: &str) -> String {
     stripped.to_string()
 }
 
+/// Error text for a failed guest execution (`generation.invoke` Err).
+/// QuickJS reports memory/allocation failures as the bare string
+/// `"null"` (its error value is null), which reads as nonsense to
+/// callers — map exactly that to the actual cause (the 32 MiB guest
+/// memory limit) instead of surfacing `"null"`.
+fn guest_execution_error(raw: &str) -> String {
+    if raw == "null" {
+        "guest execution failed: memory limit (32 MiB) or allocation error".to_string()
+    } else {
+        format!(
+            "run_script: guest execution failed: {}",
+            clean_guest_error(raw)
+        )
+    }
+}
+
 /// Sanitize one namespace segment into a valid JS identifier
 /// (`-` and friends become `_`; a leading digit gets a `_` prefix).
 /// The exact `"<server>/<tool>"` string is still what gets passed to
@@ -863,8 +885,10 @@ async fn run_script(
     let language = input
         .get("language")
         .and_then(Value::as_str)
+        .or_else(|| input.get("lang").and_then(Value::as_str))
         .unwrap_or("js");
-    if language != "js" && language != "javascript" {
+    let language_lower = language.to_lowercase();
+    if language_lower != "js" && language_lower != "javascript" {
         return Ok(script_envelope(
             false,
             Value::Null,
@@ -1065,10 +1089,7 @@ async fn run_script(
             false,
             Value::Null,
             Vec::new(),
-            Some(format!(
-                "run_script: guest execution failed: {}",
-                clean_guest_error(&error.to_string())
-            )),
+            Some(guest_execution_error(&error.to_string())),
             elapsed_ms(),
             tool_calls.load(Ordering::SeqCst),
         )),
@@ -1133,5 +1154,29 @@ mod tests {
             ),
             "boom"
         );
+    }
+
+    #[test]
+    fn guest_execution_null_error_maps_to_memory_limit_message() {
+        // QuickJS surfaces OOM/allocation failure as the bare
+        // string "null"; callers must see the actual cause.
+        assert_eq!(
+            guest_execution_error("null"),
+            "guest execution failed: memory limit (32 MiB) or allocation error"
+        );
+        // Any other failure keeps the existing prefixed, cleaned form.
+        assert_eq!(
+            guest_execution_error("invoke failed: boom"),
+            "run_script: guest execution failed: boom"
+        );
+    }
+
+    #[test]
+    fn run_script_schema_accepts_lang_alias() {
+        let schema = run_script_input_schema();
+        assert_eq!(schema["required"], json!(["code"]), "{schema}");
+        assert_eq!(schema["properties"]["language"]["type"], json!("string"));
+        assert_eq!(schema["properties"]["lang"]["type"], json!("string"));
+        assert_eq!(schema["properties"]["code"]["type"], json!("string"));
     }
 }

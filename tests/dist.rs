@@ -263,6 +263,20 @@ fn new_policy_plugin_installs_activates_and_removes() {
         "new names the plugin <slot>/<dir>: {}",
         created.stdout
     );
+    // With a custom `--state-dir`, the next-step remedy carries it
+    // and chains check before install.
+    let expected_next = format!(
+        "next: codemode --state-dir {} plugin check {} && codemode --state-dir {} plugin install {}",
+        state.display(),
+        dir.display(),
+        state.display(),
+        dir.display()
+    );
+    assert!(
+        created.stdout.contains(&expected_next),
+        "`plugin new` next line must carry --state-dir {expected_next:?}:\n{}",
+        created.stdout
+    );
     assert!(dir.join("manifest.json").is_file());
     assert!(dir.join("policy.js").is_file());
     assert!(dir.join("test").join("check.js").is_file());
@@ -616,6 +630,20 @@ fn plugin_check_is_a_dry_run_and_does_not_change_plugin_list() {
         "check says it did not install: {}",
         checked.stdout
     );
+    // Success parity with install: `admitted` before the check lines.
+    let admitted_at = checked
+        .stdout
+        .find("admitted")
+        .expect("check success prints admitted");
+    let schema_at = checked
+        .stdout
+        .find("schema: pass")
+        .expect("check success prints schema: pass");
+    assert!(
+        admitted_at < schema_at,
+        "check must print admitted before the pass lines:\n{}",
+        checked.stdout
+    );
     // Dry run: the active list is unchanged and nothing was persisted.
     assert_eq!(plugin_list_text(&state), "(base only)");
     assert!(
@@ -658,6 +686,26 @@ fn plugin_check_is_a_dry_run_and_does_not_change_plugin_list() {
         rejected.combined().contains("capability: FAIL"),
         "check report names the failing check:\n{}",
         rejected.combined()
+    );
+    // Failure parity with install: header alone on stdout, the
+    // multi-line rejection (with check breakdown) on stderr.
+    assert!(
+        rejected.stdout.contains("requested capabilities: call"),
+        "check failure header on stdout:\n{}",
+        rejected.stdout
+    );
+    assert!(
+        !rejected.stdout.contains("capability: FAIL") && !rejected.stdout.contains("schema: pass"),
+        "check failure breakdown must not be on stdout:\n{}",
+        rejected.stdout
+    );
+    assert!(
+        rejected
+            .stderr
+            .contains("rejected (requested capabilities: call):")
+            && rejected.stderr.contains("capability: FAIL"),
+        "check failure multi-line rejection on stderr:\n{}",
+        rejected.stderr
     );
     assert_eq!(plugin_list_text(&state), "(base only)");
 
@@ -843,11 +891,13 @@ fn plugin_remove_recovers_from_corrupt_persisted_plugin() {
         "corrupt persisted plugin should fail startup:\n{}",
         bricked.combined()
     );
+    let expected_remove = format!(
+        "codemode --state-dir {} plugin remove policy/read-only",
+        state.display()
+    );
     assert!(
-        bricked
-            .combined()
-            .contains("codemode plugin remove policy/read-only"),
-        "startup error must carry the recovery hint:\n{}",
+        bricked.combined().contains(&expected_remove),
+        "startup error must carry the state-dir-aware recovery hint {expected_remove:?}:\n{}",
         bricked.combined()
     );
     assert!(
@@ -1034,5 +1084,489 @@ fn rejected_install_on_fresh_state_dir_creates_it_and_records_history() {
     assert!(
         history.contains("shape/needs-call") && history.contains("\"rejected\""),
         "history records the rejection:\n{history}"
+    );
+}
+
+// -- AX regressions: `plugin new --name` / `--replaces` -----------------------
+
+#[test]
+fn plugin_new_replaces_scaffolds_without_clay_prev_and_installs() {
+    let scratch = TempDir::new("new-replaces");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("my-policy");
+
+    // `plugin new <dir> --slot <slot> --name <name> --replaces` in one command.
+    let created = run_cli(
+        &state,
+        &[
+            "plugin",
+            "new",
+            dir.to_str().unwrap(),
+            "--slot",
+            "policy",
+            "--name",
+            "policy/custom-policy",
+            "--replaces",
+        ],
+    );
+    assert!(
+        created.success,
+        "new --replaces failed: {}",
+        created.combined()
+    );
+    assert!(
+        created.stdout.contains("policy/custom-policy"),
+        "new names the plugin via --name: {}",
+        created.stdout
+    );
+    let manifest = manifest_at(&dir);
+    assert_eq!(manifest["name"], json!("policy/custom-policy"));
+    assert_eq!(manifest["replaces"], json!("policy"));
+    assert!(
+        manifest.get("extends").is_none(),
+        "replaces manifest: {manifest}"
+    );
+    let slot_js = fs::read_to_string(dir.join("policy.js")).unwrap();
+    assert!(
+        !slot_js.contains("clay:prev"),
+        "replaces scaffold must not use clay:prev: {slot_js}"
+    );
+    let test_js = fs::read_to_string(dir.join("test").join("check.js")).unwrap();
+    assert!(
+        !test_js.contains("(through clay:prev)"),
+        "replaces test comment must not claim clay:prev: {test_js}"
+    );
+    assert!(
+        !test_js.contains("clay:prev"),
+        "replaces test must not mention clay:prev at all: {test_js}"
+    );
+    assert!(
+        slot_js.contains("effects.call({ tool: input.tool, args: args })"),
+        "replaces scaffold calls effects directly: {slot_js}"
+    );
+
+    // It passes dry-run check and installs/activates on attempt #1,
+    // and the replaced policy still forwards tool calls end-to-end.
+    let checked = run_cli(&state, &["plugin", "check", dir.to_str().unwrap()]);
+    assert!(
+        checked.success,
+        "check --replaces failed: {}",
+        checked.combined()
+    );
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(
+        installed.success,
+        "install --replaces failed on attempt #1: {}",
+        installed.combined()
+    );
+    assert!(
+        installed.stdout.contains("(replaces policy)"),
+        "install prints replaces mode: {}",
+        installed.stdout
+    );
+    assert_eq!(plugin_list_text(&state), "policy/custom-policy");
+
+    let executed = run_cli(
+        &state,
+        &[
+            "execute",
+            r#"return await tools.call("math_add", {a: 2, b: 3});"#,
+        ],
+    );
+    assert!(executed.success, "execute failed: {}", executed.combined());
+    let result: Value = serde_json::from_str(executed.stdout.trim()).expect("execute JSON");
+    assert_eq!(
+        result["ok"],
+        json!(true),
+        "replaces policy forwards: {result}"
+    );
+    assert_eq!(result["value"]["result"], json!(5));
+}
+
+#[test]
+fn plugin_new_replaces_shape_and_discover_scaffolds_install() {
+    for slot in ["shape", "discover", "execute"] {
+        let scratch = TempDir::new(&format!("new-replaces-{slot}"));
+        let state = scratch.path().join("state");
+        let dir = scratch.path().join(format!("my-{slot}"));
+        let created = run_cli(
+            &state,
+            &[
+                "plugin",
+                "new",
+                dir.to_str().unwrap(),
+                "--slot",
+                slot,
+                "--replaces",
+            ],
+        );
+        assert!(
+            created.success,
+            "new --replaces --slot {slot} failed: {}",
+            created.combined()
+        );
+        let manifest = manifest_at(&dir);
+        assert_eq!(manifest["replaces"], json!(slot), "{slot} manifest");
+        assert!(manifest.get("extends").is_none(), "{slot}: {manifest}");
+        let slot_js = fs::read_to_string(dir.join(format!("{slot}.js"))).unwrap();
+        assert!(
+            !slot_js.contains("clay:prev"),
+            "{slot} replaces js must not use clay:prev: {slot_js}"
+        );
+        let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+        assert!(
+            installed.success,
+            "install {slot} --replaces scaffold failed: {}",
+            installed.combined()
+        );
+        assert_eq!(plugin_list_text(&state), format!("{slot}/my-{slot}"));
+        let removed = run_cli(&state, &["plugin", "remove", &format!("{slot}/my-{slot}")]);
+        assert!(removed.success, "{}", removed.combined());
+    }
+}
+
+#[test]
+fn plugin_help_documents_name_flag_on_new() {
+    let scratch = TempDir::new("plugin-new-help");
+    let state = scratch.path().join("state");
+    let out = run_cli(&state, &["plugin", "--help"]);
+    assert!(out.success, "{}", out.combined());
+    assert!(
+        out.stdout.contains("[--name <name>]"),
+        "PLUGIN_USAGE documents --name on plugin new:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("[--replaces]"),
+        "PLUGIN_USAGE documents --replaces on plugin new:\n{}",
+        out.stdout
+    );
+    // A wrong plugin-new argument is concise (hint, not full usage).
+    let bad = run_cli(&state, &["plugin", "new", "x"]);
+    assert!(!bad.success, "plugin new without --slot succeeded");
+    assert!(
+        bad.combined()
+            .contains("Run 'codemode plugin --help' for usage."),
+        "concise plugin hint:\n{}",
+        bad.combined()
+    );
+    assert!(
+        !bad.combined().contains("Subcommands:"),
+        "full PLUGIN_USAGE leaked:\n{}",
+        bad.combined()
+    );
+}
+
+#[test]
+fn plugin_check_and_install_output_order_and_failure_streams_match() {
+    fn admitted_before_pass_lines(stdout: &str, what: &str) {
+        let admitted_at = stdout.find("admitted").expect("admitted printed");
+        for check in [
+            "schema: pass",
+            "capability: pass",
+            "budget: pass",
+            "tests: pass",
+        ] {
+            let check_at = stdout
+                .find(check)
+                .unwrap_or_else(|| panic!("{what} missing {check}:\n{stdout}"));
+            assert!(
+                admitted_at < check_at,
+                "{what}: admitted ({admitted_at}) must precede {check} ({check_at}):\n{stdout}"
+            );
+        }
+    }
+
+    let scratch = TempDir::new("check-install-parity");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("parity-policy");
+    let created = run_cli(
+        &state,
+        &["plugin", "new", dir.to_str().unwrap(), "--slot", "policy"],
+    );
+    assert!(created.success, "{}", created.combined());
+
+    // Success: both print `admitted` before the four pass lines.
+    let checked = run_cli(&state, &["plugin", "check", dir.to_str().unwrap()]);
+    assert!(checked.success, "check: {}", checked.combined());
+    admitted_before_pass_lines(&checked.stdout, "plugin check");
+
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(installed.success, "install: {}", installed.combined());
+    admitted_before_pass_lines(&installed.stdout, "plugin install");
+    let removed = run_cli(&state, &["plugin", "remove", "policy/parity-policy"]);
+    assert!(removed.success, "{}", removed.combined());
+
+    // Failure (admission rejection): both print only the header on
+    // stdout and the multi-line rejection on stderr.
+    let bad_dir = scratch.path().join("shape-needs-call");
+    fs::create_dir_all(&bad_dir).unwrap();
+    let manifest = json!({
+        "name": "shape/needs-call",
+        "version": "0.1.0",
+        "replaces": "shape",
+        "required_capabilities": [{"effect": "call", "constraint": null}],
+        "input_schema": base::script_result_schema(),
+        "output_schema": base::script_result_schema(),
+        "tests": []
+    });
+    fs::write(
+        bad_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bad_dir.join("shape.js"),
+        "export default function main(input, effects) { return input; }\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["plugin", "check", bad_dir.to_str().unwrap()],
+        vec!["plugin", "install", bad_dir.to_str().unwrap()],
+    ] {
+        let out = run_cli(&state, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        assert!(
+            out.stdout.contains("requested capabilities: call"),
+            "{args:?} header on stdout:\n{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("FAIL") && !out.stdout.contains("schema:"),
+            "{args:?} breakdown must not be on stdout:\n{}",
+            out.stdout
+        );
+        assert!(
+            out.stderr
+                .contains("rejected (requested capabilities: call):")
+                && out.stderr.contains("capability: FAIL")
+                && out.stderr.contains("requires effect 'call'"),
+            "{args:?} multi-line rejection on stderr:\n{}",
+            out.stderr
+        );
+        assert!(
+            !out.stdout.contains("admitted") && !out.stderr.contains("admitted"),
+            "{args:?} must not claim admitted on failure:\n{}",
+            out.combined()
+        );
+    }
+    assert_eq!(plugin_list_text(&state), "(base only)");
+}
+
+#[test]
+fn plugin_new_bad_slot_includes_usage_hint() {
+    let scratch = TempDir::new("plugin-new-bad-slot");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("bogus-plugin");
+
+    let out = run_cli(
+        &state,
+        &["plugin", "new", dir.to_str().unwrap(), "--slot", "bogus"],
+    );
+    assert!(!out.success, "plugin new --slot bogus succeeded");
+    let combined = out.combined();
+    assert!(
+        combined.contains("invalid slot 'bogus'"),
+        "bad-slot error names the slot:\n{combined}"
+    );
+    assert!(
+        combined.contains("\nRun 'codemode plugin --help' for usage."),
+        "bad-slot error carries the concise usage hint:\n{combined}"
+    );
+    assert!(
+        !combined.contains("Subcommands:"),
+        "full PLUGIN_USAGE leaked:\n{combined}"
+    );
+}
+
+#[test]
+fn plugin_check_already_active_fails_with_state_dir_aware_hint() {
+    let scratch = TempDir::new("plugin-check-active");
+    let state = scratch.path().join("state");
+    let dir = scratch.path().join("my-policy");
+
+    let created = run_cli(
+        &state,
+        &["plugin", "new", dir.to_str().unwrap(), "--slot", "policy"],
+    );
+    assert!(created.success, "{}", created.combined());
+    let installed = run_cli(&state, &["plugin", "install", dir.to_str().unwrap()]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/my-policy");
+
+    // Re-checking an already-active plugin fails with the
+    // state-dir-aware remove-first hint, before any admission run.
+    let checked = run_cli(&state, &["plugin", "check", dir.to_str().unwrap()]);
+    assert!(!checked.success, "check of an active plugin succeeded");
+    let expected = format!(
+        "plugin 'policy/my-policy' is already active; remove it first with 'codemode --state-dir {} plugin remove policy/my-policy' before re-checking",
+        state.display()
+    );
+    assert!(
+        checked.combined().contains(&expected),
+        "already-active hint {expected:?}:\n{}",
+        checked.combined()
+    );
+    assert!(
+        !checked.stdout.contains("passed check"),
+        "active-plugin check must not claim success:\n{}",
+        checked.stdout
+    );
+    assert_eq!(plugin_list_text(&state), "policy/my-policy");
+}
+
+#[test]
+fn plugin_remove_not_active_lists_active_plugins() {
+    let scratch = TempDir::new("plugin-remove-active-list");
+    let state = scratch.path().join("state");
+
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+
+    // Not active: the error lists the currently active plugins.
+    let missing = run_cli(&state, &["plugin", "remove", "policy/missing"]);
+    assert!(!missing.success, "removing an inactive plugin succeeded");
+    let combined = missing.combined();
+    assert!(
+        combined.contains("plugin 'policy/missing' is not active (active: policy/read-only)"),
+        "not-active error lists active plugins:\n{combined}"
+    );
+    assert!(
+        !combined.to_lowercase().contains("overlay"),
+        "not-active error leaks internal jargon:\n{combined}"
+    );
+
+    // With nothing active, the list is `(none)`.
+    let removed = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(removed.success, "{}", removed.combined());
+    let again = run_cli(&state, &["plugin", "remove", "policy/read-only"]);
+    assert!(!again.success, "removing an inactive plugin succeeded");
+    assert!(
+        again
+            .combined()
+            .contains("plugin 'policy/read-only' is not active (active: (none))"),
+        "not-active error lists (none):\n{}",
+        again.combined()
+    );
+}
+
+#[test]
+fn plugin_reset_recovers_corrupt_stack_and_clears_active() {
+    let scratch = TempDir::new("plugin-reset-dist");
+    let state = scratch.path().join("state");
+
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+
+    // Present (valid) stack: reset clears the active list.
+    let reset = run_cli(&state, &["plugin", "reset"]);
+    assert!(reset.success, "plugin reset failed: {}", reset.combined());
+    assert_eq!(plugin_list_text(&state), "(base only)");
+
+    // Reinstall, then corrupt the stack: startup fails naming the
+    // reset remedy, and reset recovers without a runtime build.
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    fs::write(state.join("stack.json"), "not json {{{ corrupt").unwrap();
+    let bricked = run_cli(&state, &["plugin", "list"]);
+    assert!(!bricked.success, "corrupt stack should fail startup");
+    let concrete = format!("codemode --state-dir {} plugin reset", state.display());
+    assert!(
+        bricked
+            .combined()
+            .contains("codemode [--state-dir <path>] plugin reset")
+            && bricked.combined().contains(&concrete),
+        "corrupt stack error mentions plugin reset:\n{}",
+        bricked.combined()
+    );
+    let reset = run_cli(&state, &["plugin", "reset"]);
+    assert!(
+        reset.success,
+        "plugin reset did not recover a corrupt stack: {}",
+        reset.combined()
+    );
+    assert!(
+        reset.stdout.contains("reset plugin stack") && reset.stdout.contains(r#"{"active":[]}"#),
+        "reset confirmation: {}",
+        reset.stdout
+    );
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(state.join("stack.json")).unwrap())
+            .expect("stack.json valid after reset");
+    assert_eq!(persisted, json!({"active": []}));
+    assert_eq!(plugin_list_text(&state), "(base only)");
+}
+
+#[test]
+fn plugin_subcommand_help_is_concise_and_specific() {
+    let scratch = TempDir::new("plugin-subcommand-help");
+    let state = scratch.path().join("state");
+
+    let full = run_cli(&state, &["plugin", "--help"]);
+    assert!(full.success, "{}", full.combined());
+    let full_lines = full.stdout.lines().count();
+
+    for (subcommand, needle) in [
+        ("list", "plugin list [--available]"),
+        ("install", "plugin install <source>"),
+        ("remove", "plugin remove <name>"),
+        ("new", "plugin new <dir>"),
+        ("check", "plugin check <dir>"),
+        ("reset", "plugin reset"),
+    ] {
+        for help in ["--help", "-h"] {
+            let out = run_cli(&state, &["plugin", subcommand, help]);
+            assert!(
+                out.success,
+                "plugin {subcommand} {help} failed: {}",
+                out.combined()
+            );
+            assert!(
+                out.stdout.contains(needle),
+                "plugin {subcommand} {help} missing {needle:?}:\n{}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.lines().count() < full_lines,
+                "plugin {subcommand} {help} must be concise vs full usage:\n{}",
+                out.stdout
+            );
+            assert!(
+                !out.stdout.to_lowercase().contains("overlay"),
+                "plugin {subcommand} help leaks internal jargon:\n{}",
+                out.stdout
+            );
+        }
+        // `plugin help <subcommand>` reaches the same usage.
+        let via_help = run_cli(&state, &["plugin", "help", subcommand]);
+        assert!(
+            via_help.success,
+            "plugin help {subcommand}: {}",
+            via_help.combined()
+        );
+        assert!(
+            via_help.stdout.contains(needle),
+            "plugin help {subcommand} missing {needle:?}:\n{}",
+            via_help.combined()
+        );
+    }
+
+    // Specific, not the full sheet: check help does not document install.
+    let check = run_cli(&state, &["plugin", "check", "--help"]);
+    assert!(check.success, "{}", check.combined());
+    assert!(
+        !check.stdout.contains("install <source>"),
+        "check help must be per-subcommand, not full PLUGIN_USAGE:\n{}",
+        check.stdout
+    );
+    let reset = run_cli(&state, &["plugin", "reset", "--help"]);
+    assert!(reset.success, "{}", reset.combined());
+    assert!(
+        reset.stdout.contains(r#"{"active":[]}"#),
+        "reset help documents the target stack:\n{}",
+        reset.stdout
     );
 }

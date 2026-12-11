@@ -4,9 +4,11 @@
 // the TypeScript-style rendering lives in each descriptor's
 // `description`: one compact `declare function ...` line derived
 // from the tool's input_schema, followed by the original
-// description and a read-only/mutating marker. `name`,
-// `input_schema`, and `read_only` pass through unchanged, so
-// existing consumers of the base shape keep working.
+// description and a read-only/mutating marker. `name` and
+// `read_only` pass through unchanged, while `input_schema` shrinks
+// to `{ type: "object" }` (the full typed signature is already in
+// `description`), so the compact form actually reduces payload
+// bytes instead of repeating the schema.
 
 function tsType(schema) {
   if (!schema || typeof schema !== "object") {
@@ -70,7 +72,7 @@ export default async function main(input, effects) {
       return {
         name: tool.name,
         description: signature(tool) + " // " + tool.description + " " + marker,
-        input_schema: tool.input_schema || { type: "object" },
+        input_schema: { type: "object" },
         read_only: Boolean(tool.read_only),
       };
     }),

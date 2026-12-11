@@ -482,16 +482,29 @@ fn cli_search_and_execute() {
     assert_eq!(executed["ok"], json!(true));
     assert_eq!(executed["value"]["result"], json!(5));
 
+    // CLI `--lang python` is a usage error (exit 1), not a guest
+    // envelope: the error names the language and hints at
+    // `execute --help`, and nothing JSON-shaped hits stdout.
     let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", "python"]);
-    assert!(lang.success, "execute --lang failed: {}", lang.stderr);
-    let rejected: Value = serde_json::from_str(lang.stdout.trim()).expect("execute prints JSON");
-    assert_eq!(rejected["ok"], json!(false));
     assert!(
-        rejected["error"]
-            .as_str()
-            .unwrap()
-            .contains("unsupported language"),
-        "rejected: {rejected}"
+        !lang.success,
+        "execute --lang python unexpectedly succeeded"
+    );
+    assert!(
+        lang.combined().contains("unsupported language 'python'"),
+        "unsupported language named:\n{}",
+        lang.combined()
+    );
+    assert!(
+        lang.combined()
+            .contains("Run 'codemode execute --help' for usage."),
+        "concise hint:\n{}",
+        lang.combined()
+    );
+    assert!(
+        lang.stdout.trim().is_empty() && !lang.stdout.contains("\"ok\""),
+        "no ScriptResult envelope on a usage error:\n{}",
+        lang.stdout
     );
 
     let listed = run_cli(&state_dir, &["plugin", "list"]);
@@ -577,18 +590,40 @@ fn cli_polish_frozen_tools_guest_envelope_version_search_and_inspect_pretty() {
     assert!(inspected_json["slots"].is_object());
     assert_eq!(inspected_json["active_overlays"], json!([]));
 
-    // The unsupported-language envelope carries no stale version wording.
-    let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", "python"]);
-    assert!(lang.success, "execute --lang failed: {}", lang.stderr);
-    let rejected: Value = serde_json::from_str(lang.stdout.trim()).expect("execute prints JSON");
-    let rejected_error = rejected["error"].as_str().expect("error message");
+    // An unsupported `--lang` is a CLI usage error (exit 1, stderr),
+    // with no guest envelope and no stale version wording.
+    for lang_value in ["python", "Python", "PYTHON"] {
+        let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", lang_value]);
+        assert!(
+            !lang.success,
+            "execute --lang {lang_value} unexpectedly succeeded"
+        );
+        assert!(
+            lang.combined().contains("unsupported language 'python'"),
+            "rejected ({lang_value}):\n{}",
+            lang.combined()
+        );
+        assert!(
+            !lang.combined().contains("v0.1"),
+            "stale version wording in error: {}",
+            lang.combined()
+        );
+        assert!(
+            lang.stdout.trim().is_empty(),
+            "no stdout envelope on usage error: {}",
+            lang.stdout
+        );
+    }
+    // The `--lang=<value>` form is validated the same way.
+    let lang_eq = run_cli(&state_dir, &["execute", "return 1;", "--lang=rust"]);
     assert!(
-        rejected_error.contains("unsupported language"),
-        "rejected: {rejected}"
+        !lang_eq.success,
+        "execute --lang=rust unexpectedly succeeded"
     );
     assert!(
-        !rejected_error.contains("v0.1"),
-        "stale version wording in error: {rejected_error}"
+        lang_eq.combined().contains("unsupported language 'rust'"),
+        "rejected: {}",
+        lang_eq.combined()
     );
 }
 
@@ -720,6 +755,18 @@ fn mcp_stdio_round_trip() {
         tools[0]["inputSchema"]["properties"]["query"]
     );
     assert_eq!(tools[1]["inputSchema"]["required"], json!(["code"]));
+    // `lang` is allowed alongside `language` (additionalProperties:
+    // false would otherwise reject it before it ever ran).
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["lang"]["type"],
+        json!("string"),
+        "execute lang alias in schema: {}",
+        tools[1]["inputSchema"]
+    );
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["language"]["type"],
+        json!("string")
+    );
     // The execute tool description teaches MCP-only agents the guest
     // surface: the frozen `mcp.*` proxy, `tools.call`, parallel
     // calls, and console.log.
@@ -811,6 +858,51 @@ fn mcp_stdio_round_trip() {
     let bad_query = client.recv();
     assert_eq!(bad_query["id"], json!(8));
     assert_eq!(bad_query["error"]["code"], json!(-32602), "{bad_query}");
+
+    // `lang` alias: an unsupported language is an `isError: true`
+    // envelope, never a silent JavaScript run.
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "execute",
+            "arguments": {"code": "return 1;", "lang": "python"}
+        }
+    }));
+    let lang_python = client.recv();
+    assert_eq!(lang_python["id"], json!(9));
+    assert_eq!(
+        lang_python["result"]["isError"],
+        json!(true),
+        "{lang_python}"
+    );
+    assert_eq!(
+        lang_python["result"]["structuredContent"]["ok"],
+        json!(false),
+        "{lang_python}"
+    );
+    let lang_error = lang_python["result"]["structuredContent"]["error"]
+        .as_str()
+        .expect("unsupported-language error");
+    assert!(
+        lang_error.contains("unsupported language") && lang_error.contains("python"),
+        "lang=python envelope: {lang_error}"
+    );
+
+    // A supported `lang` runs normally.
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "execute",
+            "arguments": {"code": "return 3;", "lang": "js"}
+        }
+    }));
+    let lang_js = client.recv();
+    assert_eq!(lang_js["result"]["isError"], json!(false), "{lang_js}");
+    assert_eq!(lang_js["result"]["structuredContent"]["value"], json!(3));
 
     client.finish();
 }
@@ -1256,4 +1348,814 @@ fn readonly_commands_do_not_create_state_dir() {
     let removed = run_cli(&install_state, &["plugin", "remove", "policy/read-only"]);
     assert!(removed.success, "remove failed: {}", removed.combined());
     assert!(install_state.exists());
+}
+
+// -- AX regressions: multi-token search, -- separator, --lang case,
+//    servers list/remove, inspect --slot, concise errors, starters --
+
+#[test]
+fn multi_token_search_matches_every_token_case_insensitively() {
+    let registry = effects::builtin_registry();
+    let names = |query: &str| -> Vec<String> {
+        registry
+            .search(query)
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .collect()
+    };
+    // Every token must appear in name or description.
+    assert_eq!(names("math add"), ["math_add"]);
+    assert_eq!(names("ADD numbers"), ["math_add"]);
+    assert_eq!(names("KV store"), ["kv_get", "kv_put"]);
+    assert_eq!(names("kv missingtoken"), Vec::<String>::new());
+    assert_eq!(names("  ").len(), 6, "whitespace query lists all tools");
+    assert_eq!(names("").len(), 6);
+}
+
+#[test]
+fn cli_multi_token_search_lang_case_dashdash_and_concise_errors() {
+    let scratch = TempDir::new("cli-ax");
+    let state_dir = scratch.path().join("state");
+
+    // Multi-token search via CLI.
+    let searched = run_cli(&state_dir, &["search", "KV Store"]);
+    assert!(searched.success, "search failed: {}", searched.combined());
+    let searched_json: Value = serde_json::from_str(searched.stdout.trim()).expect("search JSON");
+    assert_eq!(tool_names(&searched_json), ["kv_get", "kv_put"]);
+
+    // `--` passes a query starting with `-` through cleanly.
+    let dashed = run_cli(&state_dir, &["search", "--", "-math"]);
+    assert!(dashed.success, "search -- failed: {}", dashed.combined());
+    let dashed_json: Value = serde_json::from_str(dashed.stdout.trim()).expect("search JSON");
+    assert_eq!(tool_names(&dashed_json), Vec::<String>::new());
+
+    // `--lang` is case-insensitive (JS / JavaScript).
+    for lang in ["JS", "Js", "JavaScript", "JAVASCRIPT"] {
+        let out = run_cli(&state_dir, &["execute", "return 7;", "--lang", lang]);
+        assert!(out.success, "--lang {lang} failed: {}", out.combined());
+        let result: Value = serde_json::from_str(out.stdout.trim()).expect("execute JSON");
+        assert_eq!(result["ok"], json!(true), "--lang {lang}: {result}");
+        assert_eq!(result["value"], json!(7), "--lang {lang}: {result}");
+    }
+
+    // `--` passes code starting with `-` through as code, not a flag.
+    let dashed_code = run_cli(&state_dir, &["execute", "--", "-1"]);
+    assert!(
+        dashed_code.success,
+        "execute -- -1 failed: {}",
+        dashed_code.combined()
+    );
+    let dashed_result: Value =
+        serde_json::from_str(dashed_code.stdout.trim()).expect("execute JSON");
+    assert_eq!(dashed_result["ok"], json!(true), "{dashed_result}");
+    let help_code = run_cli(&state_dir, &["execute", "--", "--help"]);
+    assert!(
+        help_code.success,
+        "execute -- --help: {}",
+        help_code.combined()
+    );
+    let help_result: Value =
+        serde_json::from_str(help_code.stdout.trim()).expect("execute JSON, not usage text");
+    assert_eq!(help_result["ok"], json!(false), "{help_result}");
+
+    // Concise usage errors: specific error + hint, no full USAGE dump.
+    for (args, hint) in [
+        (vec!["search", "--bogus"], "codemode search --help"),
+        (vec!["execute", "--bogus"], "codemode execute --help"),
+        (vec!["inspect", "--bogus"], "codemode inspect --help"),
+        (vec!["import", "--bogus"], "codemode import --help"),
+        (vec!["mcp", "--bogus"], "codemode mcp --help"),
+        (vec!["skill", "--bogus"], "codemode skill --help"),
+        (vec!["plugin", "bogus"], "codemode plugin --help"),
+        (vec!["plugin", "check", "--bogus"], "codemode plugin --help"),
+        (vec!["servers", "bogus"], "codemode servers --help"),
+        (vec!["servers", "--bogus"], "codemode servers --help"),
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        let combined = out.combined();
+        assert!(
+            combined.contains(&format!("Run '{hint}' for usage.")),
+            "{args:?} missing concise hint:\n{combined}"
+        );
+        assert!(
+            !combined.contains("Commands:"),
+            "{args:?} dumped full USAGE:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn cli_servers_list_and_remove_are_readonly_safe_and_never_expand_secrets() {
+    let scratch = TempDir::new("cli-servers");
+    // Deliberately never created: `servers list` must not create it.
+    let state_dir = scratch.path().join("fresh-state");
+    assert!(!state_dir.exists());
+
+    for args in [vec!["servers"], vec!["servers", "list"]] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} failed: {}", out.combined());
+        assert_eq!(out.stdout.trim(), "(none)", "{args:?}");
+        assert!(
+            !state_dir.exists(),
+            "{args:?} created the state dir (list is read-only)"
+        );
+    }
+    // Removing from an empty config lists `(none)` and stays clean.
+    let missing = run_cli(&state_dir, &["servers", "remove", "nope"]);
+    assert!(!missing.success, "removing a missing server succeeded");
+    assert!(
+        missing.combined().contains("(none)"),
+        "missing-server error lists (none):\n{}",
+        missing.combined()
+    );
+    assert!(!state_dir.exists(), "failed remove created the state dir");
+
+    // Configure two servers with unexpanded placeholders.
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("servers.json"),
+        r#"{
+          "alpha": {"command": "${MY_SECRET_CMD}", "args": ["--token", "${MY_TOKEN}"], "env": {"K": "v"}},
+          "beta": {"command": "node", "args": ["server.js", "--port", "8080"]}
+        }"#,
+    )
+    .unwrap();
+    let listed = run_cli(&state_dir, &["servers", "list"]);
+    assert!(listed.success, "servers list failed: {}", listed.combined());
+    assert!(
+        listed.stdout.contains("alpha  ${MY_SECRET_CMD} (2 args)"),
+        "alpha line (placeholder verbatim, 2 spaces, arg count):\n{}",
+        listed.stdout
+    );
+    assert!(
+        listed.stdout.contains("beta  node (3 args)"),
+        "beta line:\n{}",
+        listed.stdout
+    );
+
+    // Remove (long and alias forms); file is written back.
+    let removed = run_cli(&state_dir, &["servers", "remove", "alpha"]);
+    assert!(
+        removed.success,
+        "servers remove failed: {}",
+        removed.combined()
+    );
+    let listed = run_cli(&state_dir, &["servers", "list"]);
+    assert_eq!(listed.stdout.trim(), "beta  node (3 args)");
+    let removed = run_cli(&state_dir, &["servers", "rm", "beta"]);
+    assert!(removed.success, "servers rm failed: {}", removed.combined());
+    let listed = run_cli(&state_dir, &["servers"]);
+    assert_eq!(listed.stdout.trim(), "(none)");
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("servers.json")).unwrap())
+            .expect("servers.json stays valid JSON after remove");
+    assert_eq!(persisted, json!({}));
+
+    // Not-found error lists the configured names.
+    fs::write(
+        state_dir.join("servers.json"),
+        r#"{"gamma": {"command": "sh", "args": []}, "delta": {"command": "node"}}"#,
+    )
+    .unwrap();
+    let missing = run_cli(&state_dir, &["servers", "remove", "nope"]);
+    assert!(!missing.success);
+    let combined = missing.combined();
+    assert!(
+        combined.contains("gamma") && combined.contains("delta"),
+        "not-found error lists configured names:\n{combined}"
+    );
+    assert!(
+        combined.contains("Run 'codemode servers --help' for usage."),
+        "concise hint:\n{combined}"
+    );
+
+    // Help works bare and with -h.
+    for args in [vec!["servers", "--help"], vec!["servers", "-h"]] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} failed: {}", out.combined());
+        assert!(
+            out.stdout.contains("servers") && out.stdout.contains("remove"),
+            "{args:?} help:\n{}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn cli_inspect_slot_filters_and_unknown_slot_lists_available() {
+    let scratch = TempDir::new("cli-inspect-slot");
+    let state_dir = scratch.path().join("state");
+
+    let filtered = run_cli(&state_dir, &["inspect", "--slot", "policy"]);
+    assert!(
+        filtered.success,
+        "inspect --slot failed: {}",
+        filtered.combined()
+    );
+    let filtered_json: Value =
+        serde_json::from_str(filtered.stdout.trim()).expect("filtered inspect JSON");
+    assert!(filtered_json.is_object(), "slot value: {filtered_json}");
+    // The filtered value is only that slot: no top-level `slots` map.
+    assert!(filtered_json.get("slots").is_none(), "{filtered_json}");
+    assert!(
+        filtered_json.get("active_overlays").is_none(),
+        "{filtered_json}"
+    );
+
+    let pretty = run_cli(&state_dir, &["inspect", "--pretty", "--slot=shape"]);
+    assert!(
+        pretty.success,
+        "inspect --pretty --slot= failed: {}",
+        pretty.combined()
+    );
+    assert!(
+        pretty.stdout.contains("\n  \""),
+        "filtered --pretty is indented:\n{}",
+        pretty.stdout
+    );
+    let pretty_json: Value = serde_json::from_str(&pretty.stdout).expect("pretty slot JSON");
+    assert!(pretty_json.is_object());
+
+    let unknown = run_cli(&state_dir, &["inspect", "--slot", "bogus"]);
+    assert!(!unknown.success, "inspect --slot bogus succeeded");
+    let combined = unknown.combined();
+    for slot in ["discover", "execute", "policy", "shape"] {
+        assert!(
+            combined.contains(slot),
+            "available slots list missing {slot}:\n{combined}"
+        );
+    }
+    assert!(
+        combined.contains("Run 'codemode inspect --help' for usage."),
+        "concise hint:\n{combined}"
+    );
+    assert!(
+        !combined.contains("Commands:"),
+        "full USAGE leaked:\n{combined}"
+    );
+}
+
+#[test]
+fn cli_ts_compact_shrinks_input_schema() {
+    let scratch = TempDir::new("cli-ts-compact");
+    let state_dir = scratch.path().join("state");
+
+    let before = run_cli(&state_dir, &["search", "math_add"]);
+    assert!(before.success, "before search: {}", before.combined());
+    let before_json: Value = serde_json::from_str(before.stdout.trim()).expect("search JSON");
+    let before_schema_len = serde_json::to_string(&before_json["tools"][0]["input_schema"])
+        .unwrap()
+        .len();
+
+    let installed = run_cli(&state_dir, &["plugin", "install", "discover/ts-compact"]);
+    assert!(
+        installed.success,
+        "install ts-compact: {}",
+        installed.combined()
+    );
+
+    let after = run_cli(&state_dir, &["search", "math_add"]);
+    assert!(after.success, "after search: {}", after.combined());
+    let after_json: Value = serde_json::from_str(after.stdout.trim()).expect("search JSON");
+    assert_eq!(
+        after_json["tools"][0]["input_schema"],
+        json!({"type": "object"}),
+        "ts-compact shrinks input_schema to {{type: object}}"
+    );
+    let after_schema_len = serde_json::to_string(&after_json["tools"][0]["input_schema"])
+        .unwrap()
+        .len();
+    assert!(
+        after_schema_len < before_schema_len,
+        "schema bytes shrink: {before_schema_len} -> {after_schema_len}"
+    );
+    assert!(
+        after_json["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("tools.call(\"math_add\""),
+        "typed signature lives in description: {after_json}"
+    );
+}
+
+#[test]
+fn cli_shape_truncate_redacts_new_secret_patterns() {
+    let scratch = TempDir::new("cli-shape-secrets");
+    let state_dir = scratch.path().join("state");
+    let installed = run_cli(&state_dir, &["plugin", "install", "shape/truncate-8kb"]);
+    assert!(installed.success, "install shape: {}", installed.combined());
+
+    let code = r#"return "sk_live_abcdefgh1234 sk_test_abcdefgh1234 AKIAIOSFODNN7EXAMPLE password: supersecret123 token=abc123xyz9 API_KEY: myapikeyvalue1 secret=abc123 api-key: abc123 api_key=abc123 token=xyz";"#;
+    let out = run_cli(&state_dir, &["execute", code]);
+    assert!(out.success, "execute failed: {}", out.combined());
+    let result: Value = serde_json::from_str(out.stdout.trim()).expect("execute JSON");
+    assert_eq!(result["ok"], json!(true), "{result}");
+    let value = result["value"].as_str().expect("string value");
+    for secret in [
+        "sk_live_abcdefgh1234",
+        "sk_test_abcdefgh1234",
+        "AKIAIOSFODNN7EXAMPLE",
+        "supersecret123",
+        "abc123xyz9",
+        "myapikeyvalue1",
+        "abc123",
+        "token=xyz",
+    ] {
+        assert!(
+            !value.contains(secret),
+            "secret {secret} leaked in: {value}"
+        );
+    }
+    for expected in [
+        "sk_live_[REDACTED]",
+        "sk_test_[REDACTED]",
+        "AKIA[REDACTED]",
+        "password: [REDACTED]",
+        "token=[REDACTED]",
+        "API_KEY: [REDACTED]",
+        "secret=[REDACTED]",
+        "api-key: [REDACTED]",
+        "api_key=[REDACTED]",
+    ] {
+        assert!(value.contains(expected), "missing {expected} in: {value}");
+    }
+}
+
+#[test]
+fn cli_lint_no_while_true_allows_strings_and_comments() {
+    let scratch = TempDir::new("cli-lint");
+    let state_dir = scratch.path().join("state");
+    let installed = run_cli(&state_dir, &["plugin", "install", "lint/no-while-true"]);
+    assert!(installed.success, "install lint: {}", installed.combined());
+
+    // `"while (true)"` in a string is allowed and runs.
+    let allowed = run_cli(&state_dir, &["execute", "return 'while (true)';"]);
+    assert!(allowed.success, "execute failed: {}", allowed.combined());
+    let allowed_result: Value = serde_json::from_str(allowed.stdout.trim()).expect("execute JSON");
+    assert_eq!(allowed_result["ok"], json!(true), "{allowed_result}");
+    assert_eq!(allowed_result["value"], json!("while (true)"));
+
+    // In comments (line and block) it is also allowed.
+    for code in ["// while (true)\nreturn 2;", "/* while (true) */ return 3;"] {
+        let out = run_cli(&state_dir, &["execute", code]);
+        assert!(out.success, "execute {code:?}: {}", out.combined());
+        let result: Value = serde_json::from_str(out.stdout.trim()).expect("execute JSON");
+        assert_eq!(result["ok"], json!(true), "{code:?}: {result}");
+    }
+
+    // A real `while (true) {}` is still blocked by lint.
+    let blocked = run_cli(&state_dir, &["execute", "while (true) {}"]);
+    assert!(blocked.success, "execute failed: {}", blocked.combined());
+    let blocked_result: Value = serde_json::from_str(blocked.stdout.trim()).expect("execute JSON");
+    assert_eq!(blocked_result["ok"], json!(false), "{blocked_result}");
+    assert!(
+        blocked_result["error"]
+            .as_str()
+            .unwrap()
+            .contains("while (true)"),
+        "{blocked_result}"
+    );
+    let blocked_error = blocked_result["error"].as_str().unwrap();
+    assert!(
+        blocked_error.contains(
+            "rewrite with a bounded loop (for / while (cond)) instead of 'while (true)' (the script was not run)"
+        ),
+        "bounded-loop remedy: {blocked_error}"
+    );
+    assert!(
+        !blocked_error.contains("explicit break"),
+        "misleading break advice removed: {blocked_error}"
+    );
+}
+
+#[test]
+fn cli_dedicated_help_and_help_topics_are_concise() {
+    let scratch = TempDir::new("cli-help-topics");
+    let state_dir = scratch.path().join("state");
+
+    // Every subcommand's `--help`/`-h` and `codemode help <subcmd>`
+    // (plus `--help <subcmd>`) prints only that subcommand's concise
+    // usage — never the full top-level USAGE.
+    for (subcommand, needle) in [
+        ("search", "search [query]"),
+        ("execute", "--file <path>"),
+        ("inspect", "inspect [--pretty]"),
+        ("import", "import <path>"),
+        ("mcp", "Usage: codemode"),
+        ("skill", "Usage: codemode"),
+        ("plugin", "codemode plugin"),
+        ("servers", "servers"),
+    ] {
+        for args in [
+            vec![subcommand, "--help"],
+            vec![subcommand, "-h"],
+            vec!["help", subcommand],
+            vec!["--help", subcommand],
+        ] {
+            let out = run_cli(&state_dir, &args);
+            assert!(out.success, "{args:?} failed: {}", out.combined());
+            assert!(
+                out.stdout.contains(needle),
+                "{args:?} help missing {needle:?}:\n{}",
+                out.stdout
+            );
+            assert!(
+                !out.stdout.contains("single-tool MCP gateway"),
+                "{args:?} dumped the full top-level USAGE:\n{}",
+                out.stdout
+            );
+            assert!(
+                !out.stdout.contains("Commands:"),
+                "{args:?} dumped the full top-level USAGE:\n{}",
+                out.stdout
+            );
+        }
+    }
+
+    // Unknown global flags and unknown commands are one concise
+    // error + hint (exit 1), never a 50-line usage dump.
+    for (args, needle) in [
+        (vec!["--bogus"], "unknown flag '--bogus'"),
+        (vec!["--bogus", "search"], "unknown flag '--bogus'"),
+        (vec!["badcmd"], "unknown command 'badcmd'"),
+        (vec!["help", "badcmd"], "unknown command 'badcmd'"),
+    ] {
+        let out = run_cli(&state_dir, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        let combined = out.combined();
+        assert!(
+            combined.contains(needle),
+            "{args:?} error missing {needle:?}:\n{combined}"
+        );
+        assert!(
+            combined.contains("Run 'codemode --help' for usage."),
+            "{args:?} missing concise hint:\n{combined}"
+        );
+        assert!(
+            !combined.contains("Commands:"),
+            "{args:?} dumped the full USAGE:\n{combined}"
+        );
+        assert!(
+            !combined.contains("single-tool MCP gateway"),
+            "{args:?} dumped the full USAGE:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn corrupt_servers_json_error_includes_recovery_hint() {
+    let scratch = TempDir::new("corrupt-servers");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("servers.json"), "not json {{{ corrupt").unwrap();
+
+    let out = run_cli(&state_dir, &["search"]);
+    assert!(!out.success, "corrupt servers.json must fail startup");
+    let combined = out.combined();
+    assert!(
+        combined.contains("servers file") && combined.contains("is corrupt"),
+        "corrupt servers error names the file:\n{combined}"
+    );
+    let expected_hint = format!(
+        "; reset or delete {} (e.g. '{{}}') and re-run 'codemode import <config>'",
+        state_dir.join("servers.json").display()
+    );
+    assert!(
+        combined.contains(&expected_hint),
+        "corrupt servers error must include the reset hint {expected_hint:?}:\n{combined}"
+    );
+}
+
+#[test]
+fn cli_import_suffix_only_when_something_was_skipped() {
+    let scratch = TempDir::new("cli-import-suffix");
+
+    // Clean empty import: no skips, so no "(see stderr for skips)".
+    let clean_state = scratch.path().join("clean-state");
+    let clean_config = scratch.path().join("clean.json");
+    fs::write(&clean_config, "{}").unwrap();
+    let clean = run_cli(&clean_state, &["import", clean_config.to_str().unwrap()]);
+    assert!(clean.success, "clean import failed: {}", clean.combined());
+    assert!(
+        clean.stdout.contains("imported 0 downstream server(s)"),
+        "clean import summary: {}",
+        clean.stdout
+    );
+    assert!(
+        !clean.stdout.contains("(see stderr for skips)"),
+        "clean import must not point at stderr:\n{}",
+        clean.stdout
+    );
+    assert!(
+        clean.stderr.trim().is_empty(),
+        "clean import: {}",
+        clean.stderr
+    );
+
+    // Only-skipped import: the suffix appears, skips are on stderr.
+    let skipped_state = scratch.path().join("skipped-state");
+    let skipped_config = scratch.path().join("skipped.json");
+    fs::write(
+        &skipped_config,
+        r#"{"mcpServers": {"remote1": {"type": "http", "url": "https://example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    let skipped = run_cli(
+        &skipped_state,
+        &["import", skipped_config.to_str().unwrap()],
+    );
+    assert!(
+        skipped.success,
+        "skipped import failed: {}",
+        skipped.combined()
+    );
+    assert!(
+        skipped.stdout.contains("(see stderr for skips)"),
+        "skipped import points at stderr:\n{}",
+        skipped.stdout
+    );
+    assert!(
+        skipped
+            .stderr
+            .contains("skipping non-stdio server 'remote1'"),
+        "skip notice on stderr: {}",
+        skipped.stderr
+    );
+
+    // Mixed import: imported names listed, suffix present (a skip
+    // really happened), valid server persisted.
+    let mixed_state = scratch.path().join("mixed-state");
+    let mixed_config = scratch.path().join("mixed.json");
+    fs::write(
+        &mixed_config,
+        r#"{"mcpServers": {"dummy": {"command": "sh", "args": ["-c", "true"]}, "remote1": {"url": "https://example.com/mcp"}}}"#,
+    )
+    .unwrap();
+    let mixed = run_cli(&mixed_state, &["import", mixed_config.to_str().unwrap()]);
+    assert!(mixed.success, "mixed import failed: {}", mixed.combined());
+    assert!(
+        mixed.stdout.contains("dummy") && mixed.stdout.contains("(see stderr for skips)"),
+        "mixed import summary:\n{}",
+        mixed.stdout
+    );
+}
+
+#[test]
+fn servers_reset_recovers_corrupt_servers_json_and_clears_present() {
+    let scratch = TempDir::new("servers-reset");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("servers.json"), "not json {{{ corrupt").unwrap();
+
+    // The corrupt error names the `servers reset` remedy (generic
+    // form and this-state-dir form).
+    let corrupt = run_cli(&state_dir, &["search"]);
+    assert!(!corrupt.success, "corrupt servers.json must fail startup");
+    let combined = corrupt.combined();
+    assert!(
+        combined.contains("codemode [--state-dir <path>] servers reset"),
+        "corrupt servers error mentions servers reset:\n{combined}"
+    );
+    let concrete = format!("codemode --state-dir {} servers reset", state_dir.display());
+    assert!(
+        combined.contains(&concrete),
+        "corrupt servers error carries state-dir-aware reset hint {concrete:?}:\n{combined}"
+    );
+
+    // Reset overwrites the corrupt file with {} and startup recovers.
+    let reset = run_cli(&state_dir, &["servers", "reset"]);
+    assert!(reset.success, "servers reset failed: {}", reset.combined());
+    assert!(
+        reset.stdout.contains("reset servers"),
+        "reset confirmation: {}",
+        reset.stdout
+    );
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("servers.json")).unwrap())
+            .expect("servers.json valid after reset");
+    assert_eq!(persisted, json!({}));
+    let listed = run_cli(&state_dir, &["servers", "list"]);
+    assert!(
+        listed.success && listed.stdout.trim() == "(none)",
+        "{}",
+        listed.combined()
+    );
+    let search = run_cli(&state_dir, &["search", "math"]);
+    assert!(
+        search.success,
+        "search after reset failed: {}",
+        search.combined()
+    );
+
+    // Reset also clears a present (valid) file.
+    fs::write(
+        state_dir.join("servers.json"),
+        r#"{"alpha": {"command": "sh", "args": []}}"#,
+    )
+    .unwrap();
+    let reset = run_cli(&state_dir, &["servers", "reset"]);
+    assert!(
+        reset.success,
+        "present-file reset failed: {}",
+        reset.combined()
+    );
+    let listed = run_cli(&state_dir, &["servers", "list"]);
+    assert_eq!(listed.stdout.trim(), "(none)");
+}
+
+#[test]
+fn plugin_reset_recovers_corrupt_stack_json_and_clears_present() {
+    let scratch = TempDir::new("plugin-reset");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(state_dir.join("stack.json"), "not json {{{ corrupt").unwrap();
+
+    let corrupt = run_cli(&state_dir, &["search"]);
+    assert!(!corrupt.success, "corrupt stack.json must fail startup");
+    let combined = corrupt.combined();
+    assert!(
+        combined.contains("codemode [--state-dir <path>] plugin reset"),
+        "corrupt stack error mentions plugin reset:\n{combined}"
+    );
+    let concrete = format!("codemode --state-dir {} plugin reset", state_dir.display());
+    assert!(
+        combined.contains(&concrete),
+        "corrupt stack error carries state-dir-aware reset hint {concrete:?}:\n{combined}"
+    );
+
+    let reset = run_cli(&state_dir, &["plugin", "reset"]);
+    assert!(reset.success, "plugin reset failed: {}", reset.combined());
+    assert!(
+        reset.stdout.contains("reset plugin stack") && reset.stdout.contains(r#"{"active":[]}"#),
+        "reset confirmation: {}",
+        reset.stdout
+    );
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(state_dir.join("stack.json")).unwrap())
+            .expect("stack.json valid after reset");
+    assert_eq!(persisted, json!({"active": []}));
+    let search = run_cli(&state_dir, &["search", "math"]);
+    assert!(
+        search.success,
+        "search after reset failed: {}",
+        search.combined()
+    );
+
+    // Reset also clears a present stack (no runtime build needed, so
+    // a dangling stack entry cannot block recovery either).
+    fs::write(
+        state_dir.join("stack.json"),
+        r#"{"active": ["policy/read-only"]}"#,
+    )
+    .unwrap();
+    let reset = run_cli(&state_dir, &["plugin", "reset"]);
+    assert!(
+        reset.success,
+        "present-file reset failed: {}",
+        reset.combined()
+    );
+    let listed = run_cli(&state_dir, &["plugin", "list"]);
+    assert!(listed.success, "{}", listed.combined());
+    assert_eq!(listed.stdout.trim(), "(base only)");
+}
+
+#[test]
+fn mcp_help_documents_protocol_hint_and_help_command() {
+    let scratch = TempDir::new("mcp-help-hint");
+    let state_dir = scratch.path().join("state");
+
+    // `mcp --help` carries the stdin/stdout/EOF protocol hint.
+    let mcp_help = run_cli(&state_dir, &["mcp", "--help"]);
+    assert!(
+        mcp_help.success,
+        "mcp --help failed: {}",
+        mcp_help.combined()
+    );
+    assert!(
+        mcp_help.stdout.contains(
+            "Reads newline-delimited JSON-RPC 2.0 on stdin (initialize, tools/list, tools/call for search/execute); writes responses on stdout; exits 0 on EOF."
+        ),
+        "mcp --help protocol hint:\n{}",
+        mcp_help.stdout
+    );
+
+    // Top-level usage mentions `help [command]`, and the help topic
+    // plumbing still works.
+    for args in [vec!["--help"], vec!["help"]] {
+        let out = run_cli(&state_dir, &args);
+        assert!(out.success, "{args:?} failed: {}", out.combined());
+        assert!(
+            out.stdout.contains("help [command]"),
+            "{args:?} usage must mention help [command]:\n{}",
+            out.stdout
+        );
+    }
+    let plugin_help = run_cli(&state_dir, &["help", "plugin"]);
+    assert!(plugin_help.success, "{}", plugin_help.combined());
+    assert!(
+        plugin_help.stdout.contains("plugin <subcommand>")
+            || plugin_help.stdout.contains("codemode plugin")
+    );
+}
+
+#[test]
+fn downstream_unset_arg_var_warns_on_spawn() {
+    let scratch = TempDir::new("cli-unset-arg");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let var = "CODEMODE_TEST_UNSET_ARG_9F3K7";
+    std::env::remove_var(var);
+    fs::write(
+        state_dir.join("servers.json"),
+        format!(r#"{{"dummy": {{"command": "sh", "args": ["-c", "true", "${{{var}}}"]}}}}"#),
+    )
+    .unwrap();
+
+    // `search` lazily spawns the dummy — the missing-arg warning
+    // must be emitted on stderr, naming server, arg index, and var.
+    let out = run_cli(&state_dir, &["search"]);
+    assert!(out.success, "search failed: {}", out.combined());
+    let expected = format!(
+        "warning: downstream server 'dummy' arg #2 references unset environment variable '{var}'"
+    );
+    assert!(
+        out.stderr.contains(&expected),
+        "unset-arg warning missing {expected:?}:\nstderr:\n{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn downstream_unset_env_var_warns_on_spawn() {
+    let scratch = TempDir::new("cli-unset-env");
+    let state_dir = scratch.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let var = "CODEMODE_TEST_UNSET_ENV_9F3K7";
+    std::env::remove_var(var);
+    fs::write(
+        state_dir.join("servers.json"),
+        format!(
+            r#"{{"dummy": {{"command": "sh", "args": ["-c", "true"], "env": {{"DUMMY_TOKEN": "${{{var}}}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // `search` lazily spawns the dummy (which exits immediately, so
+    // it is reported unavailable) — the missing-env warning must
+    // still be emitted on stderr, naming server, env key, and var.
+    let out = run_cli(&state_dir, &["search"]);
+    assert!(out.success, "search failed: {}", out.combined());
+    let expected = format!(
+        "warning: downstream server 'dummy' env 'DUMMY_TOKEN' references unset environment variable '{var}'"
+    );
+    assert!(
+        out.stderr.contains(&expected),
+        "unset-env warning missing {expected:?}:\nstderr:\n{}",
+        out.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execute_replaces_plugin_run_script_accepts_lang_alias() {
+    let scratch = TempDir::new("lang-alias");
+    let state_dir = scratch.path().join("state");
+    let overlay_dir = scratch.path().join("execute-lang-alias");
+    fs::create_dir_all(&overlay_dir).unwrap();
+    let manifest = json!({
+        "name": "execute/lang-alias",
+        "version": "0.1.0",
+        "replaces": "execute",
+        "required_capabilities": [{"effect": "run_script", "constraint": null}],
+        "input_schema": base::execute_input_schema(),
+        "output_schema": base::script_result_schema(),
+        "tests": []
+    });
+    fs::write(
+        overlay_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        overlay_dir.join("execute.js"),
+        "export default async function main(input, effects) {\n\
+           return await effects.run_script({ code: input.code, lang: input.language });\n\
+         }\n",
+    )
+    .unwrap();
+
+    let runtime = state::build_runtime_with_registry(&state_dir, effects::builtin_registry())
+        .await
+        .expect("runtime builds");
+    let overlay = state::load_overlay_dir(&overlay_dir).expect("overlay dir loads");
+    let report = runtime.submit(overlay).await;
+    assert!(report.is_admitted(), "admitted: {:?}", report.checks);
+    runtime
+        .activate(report.into_admitted().expect("admission token"))
+        .await
+        .expect("activates");
+
+    let result = execute(&runtime, "return 7;").await;
+    assert_eq!(result["ok"], json!(true), "lang alias forwards: {result}");
+    assert_eq!(result["value"], json!(7));
 }

@@ -3,6 +3,19 @@
 // `catalog` effect so it does not depend on mock handler results.
 import discover from "discover";
 
+const largeSchema = {
+  type: "object",
+  properties: {
+    alpha: { type: "string" },
+    beta: { type: "string" },
+    gamma: { type: "string" },
+    delta: { type: "string" },
+    epsilon: { type: "string" },
+    zeta: { type: "string" },
+  },
+  required: ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"],
+};
+
 export default async function test(input, effects) {
   const fakeEffects = {
     catalog: async function (request) {
@@ -32,12 +45,37 @@ export default async function test(input, effects) {
           },
           read_only: true,
         },
+        {
+          name: "large_tool",
+          description: "Do a large thing",
+          input_schema: largeSchema,
+          read_only: true,
+        },
       ];
     },
   };
   const out = await discover({ query: "" }, fakeEffects);
+  // `input_schema` shrinks to {type:"object"} (the typed signature
+  // lives in `description`): the schema field itself shrinks for
+  // every tool, and for a large schema the whole compact descriptor
+  // is smaller than the original.
+  const shrunk =
+    JSON.stringify(out.tools[0].input_schema) === '{"type":"object"}' &&
+    JSON.stringify(out.tools[1].input_schema) === '{"type":"object"}' &&
+    JSON.stringify(out.tools[2].input_schema) === '{"type":"object"}' &&
+    JSON.stringify(out.tools[2].input_schema).length <
+      JSON.stringify(largeSchema).length;
+  const originalLargeBytes = JSON.stringify({
+    name: "large_tool",
+    description: "Do a large thing",
+    input_schema: largeSchema,
+    read_only: true,
+  }).length;
+  const compactLargeBytes = JSON.stringify(out.tools[2]).length;
   return (
-    out.tools.length === 2 &&
+    out.tools.length === 3 &&
+    shrunk &&
+    compactLargeBytes < originalLargeBytes &&
     out.tools[0].name === "github/list_issues" &&
     out.tools[0].description.indexOf(
       "mcp.github.list_issues(args: { repo: string }): Promise<unknown>;"
