@@ -482,29 +482,25 @@ fn cli_search_and_execute() {
     assert_eq!(executed["ok"], json!(true));
     assert_eq!(executed["value"]["result"], json!(5));
 
-    // CLI `--lang python` is a usage error (exit 1), not a guest
-    // envelope: the error names the language and hints at
-    // `execute --help`, and nothing JSON-shaped hits stdout.
+    // CLI `--lang python` flows through the execute slot (no eager
+    // CLI rejection): with no language plugin installed the base
+    // run_script rejects it inside the ScriptResult envelope
+    // (exit 0, `ok: false`), exactly like `codemode mcp`.
     let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", "python"]);
     assert!(
-        !lang.success,
-        "execute --lang python unexpectedly succeeded"
-    );
-    assert!(
-        lang.combined().contains("unsupported language 'python'"),
-        "unsupported language named:\n{}",
+        lang.success,
+        "execute --lang python must exit 0 with an envelope:\n{}",
         lang.combined()
     );
+    let lang_result: Value = serde_json::from_str(lang.stdout.trim()).expect("execute JSON");
+    assert_eq!(lang_result["ok"], json!(false), "{lang_result}");
+    assert_eq!(lang_result["value"], Value::Null, "{lang_result}");
     assert!(
-        lang.combined()
-            .contains("Run 'codemode execute --help' for usage."),
-        "concise hint:\n{}",
-        lang.combined()
-    );
-    assert!(
-        lang.stdout.trim().is_empty() && !lang.stdout.contains("\"ok\""),
-        "no ScriptResult envelope on a usage error:\n{}",
-        lang.stdout
+        lang_result["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported language 'python'"),
+        "unsupported language named in envelope:\n{lang_result}"
     );
 
     let listed = run_cli(&state_dir, &["plugin", "list"]);
@@ -590,40 +586,47 @@ fn cli_polish_frozen_tools_guest_envelope_version_search_and_inspect_pretty() {
     assert!(inspected_json["slots"].is_object());
     assert_eq!(inspected_json["active_overlays"], json!([]));
 
-    // An unsupported `--lang` is a CLI usage error (exit 1, stderr),
-    // with no guest envelope and no stale version wording.
+    // An unpluginned `--lang` flows through the execute slot and
+    // the base run_script rejects it in the envelope (exit 0,
+    // `ok: false`), in any case and in both `--lang` forms.
     for lang_value in ["python", "Python", "PYTHON"] {
         let lang = run_cli(&state_dir, &["execute", "return 1;", "--lang", lang_value]);
         assert!(
-            !lang.success,
-            "execute --lang {lang_value} unexpectedly succeeded"
-        );
-        assert!(
-            lang.combined().contains("unsupported language 'python'"),
-            "rejected ({lang_value}):\n{}",
+            lang.success,
+            "execute --lang {lang_value} must exit 0 with an envelope:\n{}",
             lang.combined()
+        );
+        let result: Value = serde_json::from_str(lang.stdout.trim()).expect("execute JSON");
+        assert_eq!(result["ok"], json!(false), "--lang {lang_value}: {result}");
+        assert_eq!(result["value"], Value::Null, "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported language 'python'"),
+            "envelope named ({lang_value}): {result}"
         );
         assert!(
             !lang.combined().contains("v0.1"),
             "stale version wording in error: {}",
             lang.combined()
         );
-        assert!(
-            lang.stdout.trim().is_empty(),
-            "no stdout envelope on usage error: {}",
-            lang.stdout
-        );
     }
-    // The `--lang=<value>` form is validated the same way.
+    // The `--lang=<value>` form behaves the same way.
     let lang_eq = run_cli(&state_dir, &["execute", "return 1;", "--lang=rust"]);
     assert!(
-        !lang_eq.success,
-        "execute --lang=rust unexpectedly succeeded"
-    );
-    assert!(
-        lang_eq.combined().contains("unsupported language 'rust'"),
-        "rejected: {}",
+        lang_eq.success,
+        "execute --lang=rust must exit 0 with an envelope: {}",
         lang_eq.combined()
+    );
+    let lang_eq_result: Value = serde_json::from_str(lang_eq.stdout.trim()).expect("execute JSON");
+    assert_eq!(lang_eq_result["ok"], json!(false), "{lang_eq_result}");
+    assert!(
+        lang_eq_result["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported language 'rust'"),
+        "envelope: {lang_eq_result}"
     );
 }
 
@@ -1246,14 +1249,19 @@ fn cli_strict_flags_help_and_skill_limits() {
         assert!(!out.success, "{args:?} unexpectedly succeeded");
     }
 
-    // USAGE and SKILL_TEXT document `return <value>;` semantics,
-    // the stdin/`--file` code sources, and the default guest limits.
+    // USAGE and SKILL_TEXT document REPL-style last-expression
+    // return semantics, the stdin/`--file` code sources, and the
+    // default guest limits.
     let skill = run_cli(&state_dir, &["skill"]);
     assert!(skill.success, "skill failed: {}", skill.combined());
     for needle in [
         "return <value>;",
-        "expression-only scripts",
-        "return `null`",
+        "REPL-style",
+        "`return` is optional",
+        "last expression returns automatically",
+        "`undefined` -> `null`",
+        "await search(query)",
+        "await tools.search(query)",
         "codemode execute -",
         "--file <path>",
         "2s wall time",
@@ -1270,6 +1278,9 @@ fn cli_strict_flags_help_and_skill_limits() {
     assert!(top_help.success, "--help failed: {}", top_help.combined());
     for needle in [
         "return <value>;",
+        "last expression returns automatically",
+        "await search(query)",
+        "await tools.search(query)",
         "2s",
         "32 MiB",
         "100 tool calls",
@@ -2158,4 +2169,504 @@ async fn execute_replaces_plugin_run_script_accepts_lang_alias() {
     let result = execute(&runtime, "return 7;").await;
     assert_eq!(result["ok"], json!(true), "lang alias forwards: {result}");
     assert_eq!(result["value"], json!(7));
+}
+
+// -- Round upgrades: REPL return, in-script search, dual-name mcp,
+//    un-awaited warnings, language passthrough, budget attenuation --
+
+fn write_plugin_dir(dir: &Path, manifest: Value, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    for (relative, contents) in files {
+        let path = dir.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+async fn submit_and_activate(runtime: &clay_core::Runtime, dir: &Path) {
+    let overlay = state::load_overlay_dir(dir).expect("plugin dir loads");
+    let report = runtime.submit(overlay).await;
+    assert!(report.is_admitted(), "admitted: {:?}", report.checks);
+    runtime
+        .activate(report.into_admitted().expect("admission token"))
+        .await
+        .expect("activates");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repl_last_expression_returns_and_load_fallback_is_safe() {
+    let runtime = builtin_runtime().await;
+    for (code, expected) in [
+        ("1 + 2 + 3", json!(6)),
+        ("const x = 5; x * 3;", json!(15)),
+        ("const x = 5\nx * 3", json!(15)),
+        ("const s = 'a;b}c'; s", json!("a;b}c")),
+        ("const s = `a;b`; s;", json!("a;b")),
+        ("// a; comment\n42;", json!(42)),
+    ] {
+        let result = execute(&runtime, code).await;
+        assert_eq!(result["ok"], json!(true), "{code:?}: {result}");
+        assert_eq!(result["value"], expected, "{code:?}: {result}");
+    }
+    // `undefined` maps to `null` in the envelope.
+    let undefined = execute(&runtime, "undefined").await;
+    assert_eq!(undefined["ok"], json!(true), "{undefined}");
+    assert_eq!(undefined["value"], Value::Null, "{undefined}");
+    // A final awaited expression returns its value (REPL style).
+    let awaited = execute(&runtime, "await tools.call(\"math_add\", {a: 2, b: 3})").await;
+    assert_eq!(awaited["ok"], json!(true), "{awaited}");
+    assert_eq!(awaited["value"], json!({"result": 5}), "{awaited}");
+    assert_eq!(awaited["stats"]["tool_calls"], json!(1), "{awaited}");
+    // Non-expression final statements are not returned.
+    for code in ["const x = 1;", "if (true) { 41 + 1; }"] {
+        let result = execute(&runtime, code).await;
+        assert_eq!(result["ok"], json!(true), "{code:?}: {result}");
+        assert_eq!(result["value"], Value::Null, "{code:?}: {result}");
+    }
+    // Fallback-safe: the rewrite of a label statement is invalid
+    // JS, so the original code must load and run instead.
+    let label = execute(&runtime, "foo: 1").await;
+    assert_eq!(label["ok"], json!(true), "fallback label: {label}");
+    assert_eq!(label["value"], Value::Null, "{label}");
+    // Syntax errors carry the offending user line, cleanly.
+    let syntax = execute(&runtime, "const x = 1;\nconst = 3;\nreturn x;").await;
+    assert_eq!(syntax["ok"], json!(false), "{syntax}");
+    let error = syntax["error"].as_str().unwrap();
+    assert!(error.contains("guest load failed"), "{error}");
+    assert!(
+        error.contains("at line 2: const = 3;"),
+        "user line snippet: {error}"
+    );
+    for boilerplate in [
+        "__codemode",
+        "export default async function main",
+        "__inFlight",
+    ] {
+        assert!(
+            !error.contains(boilerplate),
+            "wrapper leaked {boilerplate}: {error}"
+        );
+    }
+}
+
+#[test]
+fn cli_repl_last_expression_search_and_syntax_snippet() {
+    let scratch = TempDir::new("cli-repl");
+    let state_dir = scratch.path().join("state");
+
+    let repl = run_cli(&state_dir, &["execute", "1 + 2"]);
+    assert!(repl.success, "repl execute: {}", repl.combined());
+    let repl_result: Value = serde_json::from_str(repl.stdout.trim()).expect("execute JSON");
+    assert_eq!(repl_result["ok"], json!(true), "{repl_result}");
+    assert_eq!(repl_result["value"], json!(3), "{repl_result}");
+
+    let searched = run_cli(&state_dir, &["execute", "await search(\"kv\")"]);
+    assert!(
+        searched.success,
+        "in-script search: {}",
+        searched.combined()
+    );
+    let searched_result: Value =
+        serde_json::from_str(searched.stdout.trim()).expect("execute JSON");
+    assert_eq!(searched_result["ok"], json!(true), "{searched_result}");
+    assert_eq!(
+        tool_names(&searched_result["value"]),
+        ["kv_get", "kv_put"],
+        "{searched_result}"
+    );
+
+    let syntax = run_cli(&state_dir, &["execute", "const = 3;"]);
+    assert!(
+        syntax.success,
+        "syntax execute exits 0: {}",
+        syntax.combined()
+    );
+    let syntax_result: Value = serde_json::from_str(syntax.stdout.trim()).expect("execute JSON");
+    assert_eq!(syntax_result["ok"], json!(false), "{syntax_result}");
+    let error = syntax_result["error"].as_str().unwrap();
+    assert!(error.contains("const = 3;"), "snippet: {error}");
+    assert!(
+        !error.contains("__codemode"),
+        "no wrapper boilerplate: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_script_search_and_tools_search_route_through_discover() {
+    let runtime = builtin_runtime().await;
+
+    let by_string = execute(&runtime, "return await search(\"kv\");").await;
+    assert_eq!(by_string["ok"], json!(true), "{by_string}");
+    assert_eq!(tool_names(&by_string["value"]), ["kv_get", "kv_put"]);
+    assert_eq!(by_string["stats"]["tool_calls"], json!(1), "{by_string}");
+
+    let by_tools_string = execute(&runtime, "return await tools.search(\"math\");").await;
+    assert_eq!(by_tools_string["ok"], json!(true), "{by_tools_string}");
+    assert_eq!(tool_names(&by_tools_string["value"]), ["math_add"]);
+
+    // Omitted query lists everything, like outer `search`.
+    let omitted = execute(&runtime, "return await search();").await;
+    assert_eq!(omitted["ok"], json!(true), "{omitted}");
+    assert_eq!(tool_names(&omitted["value"]).len(), 6, "{omitted}");
+    let omitted_tools = execute(&runtime, "return await tools.search();").await;
+    assert_eq!(
+        tool_names(&omitted_tools["value"]).len(),
+        6,
+        "{omitted_tools}"
+    );
+
+    // `{query}` object form works for both spellings.
+    let by_object = execute(&runtime, "return await search({query: \"kv\"});").await;
+    assert_eq!(
+        tool_names(&by_object["value"]),
+        ["kv_get", "kv_put"],
+        "{by_object}"
+    );
+    let by_tools_object = execute(&runtime, "return await tools.search({query: \"math\"});").await;
+    assert_eq!(
+        tool_names(&by_tools_object["value"]),
+        ["math_add"],
+        "{by_tools_object}"
+    );
+
+    // Both calls in one script share the guest counter.
+    let both = execute(
+        &runtime,
+        "const a = await search(\"kv\");\n\
+         const b = await tools.search(\"math\");\n\
+         return {a: a.tools.map((t) => t.name), b: b.tools.map((t) => t.name)};",
+    )
+    .await;
+    assert_eq!(both["ok"], json!(true), "{both}");
+    assert_eq!(both["value"]["a"], json!(["kv_get", "kv_put"]), "{both}");
+    assert_eq!(both["value"]["b"], json!(["math_add"]), "{both}");
+    assert_eq!(both["stats"]["tool_calls"], json!(2), "{both}");
+
+    // A non-string, non-object query is a clear TypeError.
+    let bad = execute(&runtime, "return await search(42);").await;
+    assert_eq!(bad["ok"], json!(false), "{bad}");
+    assert!(
+        bad["error"]
+            .as_str()
+            .unwrap()
+            .contains("search: query must be a string"),
+        "{bad}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_script_search_is_shaped_by_ts_compact_discover_plugin() {
+    let scratch = TempDir::new("search-ts-compact");
+    let state_dir = scratch.path().join("state");
+    let runtime = state::build_runtime_with_registry(&state_dir, effects::builtin_registry())
+        .await
+        .expect("runtime builds");
+    let plugin_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/discover/ts-compact");
+    submit_and_activate(&runtime, &plugin_dir).await;
+
+    // Outer discover is compacted...
+    let outer = discover(&runtime, "math_add").await;
+    assert_eq!(outer["tools"][0]["input_schema"], json!({"type": "object"}));
+    // ...and in-script search returns the identical shaping.
+    let inner = execute(&runtime, "return await search(\"math_add\");").await;
+    assert_eq!(inner["ok"], json!(true), "{inner}");
+    assert_eq!(
+        inner["value"], outer,
+        "in-script search matches outer: {inner}"
+    );
+    let inner_tools = execute(&runtime, "return await tools.search(\"math_add\");").await;
+    assert_eq!(inner_tools["value"], outer, "{inner_tools}");
+    assert!(
+        inner["value"]["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("tools.call(\"math_add\""),
+        "ts-compact signature: {inner}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_proxy_raw_bracket_names_resolve_alongside_sanitized() {
+    let registry = effects::ToolRegistry::new();
+    registry
+        .register_fn(
+            effects::ToolDescriptor {
+                name: "my-server/list-issues".to_string(),
+                description: "List issues on the fake downstream server".to_string(),
+                input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                read_only: true,
+            },
+            |_args: Value| Ok(json!({"issues": [1, 2]})),
+        )
+        .expect("namespaced tool registers");
+    let runtime = state::build_in_memory_runtime(registry)
+        .await
+        .expect("runtime builds");
+
+    // Raw bracket names (and every mix with sanitized segments).
+    for code in [
+        "return await mcp[\"my-server\"][\"list-issues\"]({});",
+        "return await mcp[\"my-server\"].list_issues({});",
+        "return await mcp.my_server[\"list-issues\"]({});",
+        "return await mcp.my_server.list_issues({});",
+    ] {
+        let result = execute(&runtime, code).await;
+        assert_eq!(result["ok"], json!(true), "{code}: {result}");
+        assert_eq!(
+            result["value"],
+            json!({"issues": [1, 2]}),
+            "{code}: {result}"
+        );
+    }
+    // Object.keys stays clean (sanitized identifiers only).
+    let keys = execute(&runtime, "return Object.keys(mcp);").await;
+    assert_eq!(keys["value"], json!(["my_server"]), "{keys}");
+    let raw_keys = execute(&runtime, "return Object.keys(mcp[\"my-server\"]);").await;
+    assert_eq!(raw_keys["value"], json!(["list_issues"]), "{raw_keys}");
+    // Unknown raw names still get the helpful TypeErrors.
+    let bad_server = execute(&runtime, "return mcp[\"no-server\"];").await;
+    assert_eq!(bad_server["ok"], json!(false), "{bad_server}");
+    let error = bad_server["error"].as_str().unwrap();
+    assert!(error.contains("unknown mcp server 'no-server'"), "{error}");
+    assert!(error.contains("my_server"), "{error}");
+    let bad_tool = execute(&runtime, "return mcp.my_server[\"no-tool\"];").await;
+    assert_eq!(bad_tool["ok"], json!(false), "{bad_tool}");
+    let error = bad_tool["error"].as_str().unwrap();
+    assert!(error.contains("unknown mcp tool 'no-tool'"), "{error}");
+    assert!(error.contains("list_issues"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unawaited_tool_and_search_calls_warn_in_logs() {
+    let runtime = builtin_runtime().await;
+
+    let one = execute(
+        &runtime,
+        "tools.call(\"math_add\", {a: 1, b: 2}); return 7;",
+    )
+    .await;
+    assert_eq!(one["ok"], json!(true), "{one}");
+    assert_eq!(one["value"], json!(7), "{one}");
+    assert!(
+        one["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().is_some_and(|text| text == "warning: 1 un-awaited tool/search call(s) still pending when script finished; add 'await' to capture results")),
+        "warning log: {one}"
+    );
+
+    let search = execute(&runtime, "search(\"kv\"); return 8;").await;
+    assert_eq!(search["ok"], json!(true), "{search}");
+    assert!(
+        search["logs"].as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .is_some_and(|text| text.contains("1 un-awaited"))),
+        "search warning: {search}"
+    );
+
+    let two = execute(
+        &runtime,
+        "tools.call(\"math_add\", {a: 1, b: 1}); tools.call(\"math_add\", {a: 2, b: 2}); return 1;",
+    )
+    .await;
+    assert!(
+        two["logs"].as_array().unwrap().iter().any(|line| line
+            .as_str()
+            .is_some_and(|text| text.contains("2 un-awaited"))),
+        "two pending: {two}"
+    );
+
+    // Properly awaited calls (directly or via Promise.all) do not warn.
+    for code in [
+        "return await tools.call(\"math_add\", {a: 1, b: 1});",
+        "return await Promise.all([tools.call(\"math_add\", {a: 1, b: 1})]);",
+        "return await search(\"kv\");",
+    ] {
+        let result = execute(&runtime, code).await;
+        assert_eq!(result["ok"], json!(true), "{code}: {result}");
+        assert_eq!(result["logs"], json!([]), "{code}: {result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn execute_plugin_attenuates_guest_budget_and_timeout_clamps() {
+    let scratch = TempDir::new("budget-attenuation");
+    let state_dir = scratch.path().join("state");
+    let plugin_dir = scratch.path().join("execute-attenuate");
+    // A replaces-execute plugin that asks for far more than the
+    // host ceilings: timeout_ms must clamp to 2000 and max_calls
+    // to at most 100 (here it asks 1, so one call lands, the next
+    // is budget-denied).
+    write_plugin_dir(
+        &plugin_dir,
+        json!({
+            "name": "execute/attenuate",
+            "version": "0.1.0",
+            "replaces": "execute",
+            "required_capabilities": [{"effect": "run_script", "constraint": null}],
+            "input_schema": base::execute_input_schema(),
+            "output_schema": base::script_result_schema(),
+            "tests": []
+        }),
+        &[(
+            "execute.js",
+            "export default async function main(input, effects) {\n\
+               const language = input.language === undefined || input.language === null ? \"js\" : input.language;\n\
+               return await effects.run_script({ language: language, code: input.code, timeout_ms: 60000, max_calls: 1 });\n\
+             }\n",
+        )],
+    );
+    let runtime = state::build_runtime_with_registry(&state_dir, effects::builtin_registry())
+        .await
+        .expect("runtime builds");
+    submit_and_activate(&runtime, &plugin_dir).await;
+
+    // One call fits the attenuated budget; the second is denied.
+    let one = execute(
+        &runtime,
+        "return await tools.call(\"math_add\", {a: 1, b: 2});",
+    )
+    .await;
+    assert_eq!(one["ok"], json!(true), "{one}");
+    let two = execute(
+        &runtime,
+        "const a = await tools.call(\"math_add\", {a: 1, b: 1});\n\
+         const b = await tools.call(\"math_add\", {a: 2, b: 2});\n\
+         return [a, b];",
+    )
+    .await;
+    assert_eq!(two["ok"], json!(false), "{two}");
+    assert!(
+        two["error"].as_str().unwrap().contains("budget"),
+        "budget denial: {two}"
+    );
+    assert_eq!(two["stats"]["tool_calls"], json!(1), "{two}");
+
+    // timeout_ms: 60000 clamps to the 2000 ms ceiling: an infinite
+    // loop is cut off in ~2s, not after a minute.
+    let started = std::time::Instant::now();
+    let looping = execute(&runtime, "while (true) {}").await;
+    assert_eq!(looping["ok"], json!(false), "{looping}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "clamped timeout must cut off quickly (took {:?})",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn custom_lang_execute_plugin_handles_python_via_cli_and_mcp() {
+    let scratch = TempDir::new("custom-lang");
+    let state_dir = scratch.path().join("state");
+    let plugin_dir = scratch.path().join("execute-custom-lang");
+    write_plugin_dir(
+        &plugin_dir,
+        json!({
+            "name": "execute/custom-lang",
+            "version": "0.1.0",
+            "extends": "execute",
+            "required_capabilities": [],
+            "input_schema": base::execute_input_schema(),
+            "output_schema": base::script_result_schema(),
+            "tests": []
+        }),
+        &[(
+            "execute.js",
+            "import prev from \"clay:prev\";\n\
+             export default async function main(input, effects) {\n\
+               const language = input.language === undefined || input.language === null ? \"js\" : input.language;\n\
+               if (language === \"python\") {\n\
+                 return await prev({ code: input.code, language: \"js\" });\n\
+               }\n\
+               return await prev(input);\n\
+             }\n",
+        )],
+    );
+
+    // Unpluginned: python reaches the base run_script through the
+    // execute slot and comes back as an ok:false envelope.
+    let before = run_cli(&state_dir, &["execute", "return 42;", "--lang", "python"]);
+    assert!(before.success, "before install: {}", before.combined());
+    let before_result: Value = serde_json::from_str(before.stdout.trim()).expect("execute JSON");
+    assert_eq!(before_result["ok"], json!(false), "{before_result}");
+    assert!(
+        before_result["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported language 'python'"),
+        "{before_result}"
+    );
+
+    let installed = run_cli(
+        &state_dir,
+        &["plugin", "install", plugin_dir.to_str().unwrap()],
+    );
+    assert!(installed.success, "install: {}", installed.combined());
+
+    // CLI: the language plugin intercepts python and forwards js.
+    let cli = run_cli(&state_dir, &["execute", "return 42;", "--lang", "python"]);
+    assert!(cli.success, "cli python: {}", cli.combined());
+    let cli_result: Value = serde_json::from_str(cli.stdout.trim()).expect("execute JSON");
+    assert_eq!(cli_result["ok"], json!(true), "{cli_result}");
+    assert_eq!(cli_result["value"], json!(42), "{cli_result}");
+    // Non-python languages still pass through prev untouched.
+    let cli_js = run_cli(&state_dir, &["execute", "return 43;"]);
+    let cli_js_result: Value = serde_json::from_str(cli_js.stdout.trim()).expect("execute JSON");
+    assert_eq!(cli_js_result["value"], json!(43), "{cli_js_result}");
+
+    // MCP: the same plugin handles `lang: "python"` over stdio.
+    let mut client = McpClient::spawn(&state_dir);
+    client.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "custom-lang-test", "version": "0"}}
+    }));
+    let _ = client.recv();
+    client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    client.send(&json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "execute", "arguments": {"code": "return 44;", "lang": "python"}}
+    }));
+    let executed = client.recv();
+    assert_eq!(executed["result"]["isError"], json!(false), "{executed}");
+    assert_eq!(
+        executed["result"]["structuredContent"]["value"],
+        json!(44),
+        "{executed}"
+    );
+    client.finish();
+}
+
+#[test]
+fn cli_stdout_broken_pipe_exits_zero_without_panic() {
+    let scratch = TempDir::new("sigpipe");
+    let state_dir = scratch.path().join("state");
+    // A large result guarantees the child is still producing output
+    // when the read end closes (runtime startup precedes the write).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codemode"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--demo")
+        .arg("execute")
+        .arg(r#"return "x".repeat(200000);"#)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn codemode");
+    // Close the read end immediately, like `| head -c 100`.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("child exits");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "broken pipe must exit 0 cleanly, stderr: {stderr}"
+    );
+    assert!(!stderr.contains("panic"), "no panic: {stderr}");
+    assert!(!stderr.contains("Broken pipe"), "no pipe error: {stderr}");
 }

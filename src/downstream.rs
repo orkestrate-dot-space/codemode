@@ -60,18 +60,23 @@ pub struct ImportedServers {
 // -- Placeholder expansion (host memory only, at spawn time) -----------
 
 /// Expand `${VAR}` and `{env:VAR}` from the host environment. A
-/// missing variable expands to the empty string. Only valid env-var
-/// names (`[A-Za-z_][A-Za-z0-9_]*`) expand — shell parameter
-/// expansions like `${line#pat}` in a script arg pass through
-/// untouched, as do unmatched braces. The result must never be
-/// persisted or returned to guest/catalog/inspect surfaces.
+/// missing variable expands to the empty string. The shell-style
+/// default form `${VAR:-default}` (also `{env:VAR:-default}`) uses
+/// `default` when `VAR` is unset *or empty*, without any
+/// unset-variable warning. Only valid env-var names
+/// (`[A-Za-z_][A-Za-z0-9_]*`) expand — shell parameter expansions
+/// like `${line#pat}` in a script arg pass through untouched, as do
+/// unmatched braces. The result must never be persisted or returned
+/// to guest/catalog/inspect surfaces.
 pub fn expand_placeholders(value: &str) -> String {
     expand_placeholders_reporting_missing(value, &mut |_| {})
 }
 
 /// Like [`expand_placeholders`], but invokes `on_missing` with the
-/// variable name for every placeholder whose variable is unset in
-/// the host environment (the placeholder still expands to empty).
+/// variable name for every plain placeholder whose variable is
+/// unset in the host environment (the placeholder still expands to
+/// empty). `${VAR:-default}` expansions never report missing: an
+/// unset or empty variable simply yields `default`.
 fn expand_placeholders_reporting_missing<F: FnMut(&str)>(
     value: &str,
     on_missing: &mut F,
@@ -82,7 +87,13 @@ fn expand_placeholders_reporting_missing<F: FnMut(&str)>(
         on_missing: &mut F,
     ) -> Option<usize> {
         let end = after.find('}')?;
-        let name = &after[..end];
+        let inner = &after[..end];
+        // Split an optional `:-default` suffix off the variable
+        // name; the default is everything up to the closing brace.
+        let (name, default) = match inner.split_once(":-") {
+            Some((name, default)) => (name, Some(default)),
+            None => (inner, None),
+        };
         let valid = !name.is_empty()
             && name
                 .chars()
@@ -94,9 +105,17 @@ fn expand_placeholders_reporting_missing<F: FnMut(&str)>(
         if !valid {
             return None;
         }
-        match std::env::var(name) {
-            Ok(expanded) => out.push_str(&expanded),
-            Err(_) => on_missing(name),
+        match (std::env::var(name), default) {
+            (Ok(expanded), Some(default)) => {
+                if expanded.is_empty() {
+                    out.push_str(default);
+                } else {
+                    out.push_str(&expanded);
+                }
+            }
+            (Ok(expanded), None) => out.push_str(&expanded),
+            (Err(_), Some(default)) => out.push_str(default),
+            (Err(_), None) => on_missing(name),
         }
         Some(end + 1)
     }
@@ -790,6 +809,67 @@ mod tests {
         );
         assert_eq!(expanded, ["--token=alpha", "", "plain"]);
         std::env::remove_var("CODEMODE_TEST_ARG_EXPAND_A");
+    }
+
+    #[test]
+    fn expands_var_default_placeholders_without_missing_warning() {
+        // SAFETY: same single-test env discipline as the other
+        // expansion tests (distinct variable names).
+        std::env::set_var("CODEMODE_TEST_DEFAULT_SET", "alpha");
+        std::env::set_var("CODEMODE_TEST_DEFAULT_EMPTY", "");
+        std::env::remove_var("CODEMODE_TEST_DEFAULT_MISSING");
+        assert_eq!(
+            expand_placeholders("${CODEMODE_TEST_DEFAULT_SET:-fallback}"),
+            "alpha",
+            "set var wins over the default"
+        );
+        assert_eq!(
+            expand_placeholders("${CODEMODE_TEST_DEFAULT_EMPTY:-fallback}"),
+            "fallback",
+            "empty var uses the default (shell :- semantics)"
+        );
+        assert_eq!(
+            expand_placeholders("${CODEMODE_TEST_DEFAULT_MISSING:-fallback}"),
+            "fallback"
+        );
+        assert_eq!(
+            expand_placeholders("${CODEMODE_TEST_DEFAULT_MISSING:-}"),
+            ""
+        );
+        assert_eq!(
+            expand_placeholders("{env:CODEMODE_TEST_DEFAULT_MISSING:-fallback}"),
+            "fallback"
+        );
+        assert_eq!(
+            expand_placeholders("x-${CODEMODE_TEST_DEFAULT_MISSING:-a/b:c}-y"),
+            "x-a/b:c-y",
+            "the default may contain punctuation"
+        );
+        // Plain ${VAR} keeps its exact existing behavior.
+        assert_eq!(expand_placeholders("${CODEMODE_TEST_DEFAULT_SET}"), "alpha");
+        assert_eq!(expand_placeholders("${CODEMODE_TEST_DEFAULT_EMPTY}"), "");
+        assert_eq!(
+            expand_placeholders("x-${CODEMODE_TEST_DEFAULT_MISSING}-y"),
+            "x--y"
+        );
+        // Invalid names with a default still pass through untouched.
+        assert_eq!(
+            expand_placeholders("${1BAD:-fallback}"),
+            "${1BAD:-fallback}"
+        );
+
+        // The reporting variant must NOT warn for `:-default` forms
+        // (set, empty, or unset), but plain unset placeholders still
+        // report exactly once each.
+        let mut missing: Vec<String> = Vec::new();
+        let expanded = expand_placeholders_reporting_missing(
+            "${CODEMODE_TEST_DEFAULT_SET:-d1}-${CODEMODE_TEST_DEFAULT_EMPTY:-d2}-${CODEMODE_TEST_DEFAULT_MISSING:-d3}-${CODEMODE_TEST_DEFAULT_MISSING}",
+            &mut |var| missing.push(var.to_string()),
+        );
+        assert_eq!(expanded, "alpha-d2-d3-");
+        assert_eq!(missing, ["CODEMODE_TEST_DEFAULT_MISSING".to_string()]);
+        std::env::remove_var("CODEMODE_TEST_DEFAULT_SET");
+        std::env::remove_var("CODEMODE_TEST_DEFAULT_EMPTY");
     }
 
     #[test]

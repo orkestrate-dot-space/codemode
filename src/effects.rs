@@ -490,18 +490,62 @@ fn call_input_schema() -> Value {
 
 /// `run_script` input schema: `{code, language}` (`lang` is accepted
 /// as an alias for `language`; only `code` is required — the handler
-/// defaults an absent language to `js`).
+/// defaults an absent language to `js`). `timeout_ms` / `max_calls`
+/// are optional guest-budget attenuations an `execute` plugin may
+/// pass: the handler clamps them to the host ceilings (2000 ms /
+/// 100 calls) and never raises the limits above those ceilings. The
+/// `execute` slot's own input schema is deliberately unchanged.
 fn run_script_input_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "language": {"type": "string"},
             "lang": {"type": "string"},
-            "code": {"type": "string"}
+            "code": {"type": "string"},
+            "timeout_ms": {"type": "integer"},
+            "max_calls": {"type": "integer"}
         },
         "required": ["code"],
         "additionalProperties": false
     })
+}
+
+/// Host ceiling for a guest script's wall time, in milliseconds:
+/// `guest_limits` defaults to this and a `run_script` caller may
+/// only attenuate it downward (never above).
+pub(crate) const HOST_TIMEOUT_CEILING_MS: u64 = 2000;
+
+/// Host ceiling for guest effect calls per script (`tools.call` +
+/// in-script `search` share it): a `run_script` caller may only
+/// attenuate it downward (never above).
+pub(crate) const HOST_MAX_CALLS_CEILING: usize = 100;
+
+fn integer_input(input: &Value, field: &str) -> Option<i64> {
+    match input.get(field) {
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
+            .or_else(|| number.as_f64().map(|value| value.trunc() as i64)),
+        _ => None,
+    }
+}
+
+/// Effective guest wall time for one `run_script` input: the
+/// caller's `timeout_ms` clamped to `1..=2000`, defaulting to the
+/// 2000 ms host ceiling when absent (or not an integer).
+pub(crate) fn clamped_timeout_ms(input: &Value) -> u64 {
+    integer_input(input, "timeout_ms")
+        .map(|value| value.clamp(1, HOST_TIMEOUT_CEILING_MS as i64) as u64)
+        .unwrap_or(HOST_TIMEOUT_CEILING_MS)
+}
+
+/// Effective guest effect-call budget for one `run_script` input:
+/// the caller's `max_calls` clamped to `0..=100`, defaulting to the
+/// 100-call host ceiling when absent (or not an integer).
+pub(crate) fn clamped_max_calls(input: &Value) -> usize {
+    integer_input(input, "max_calls")
+        .map(|value| value.clamp(0, HOST_MAX_CALLS_CEILING as i64) as usize)
+        .unwrap_or(HOST_MAX_CALLS_CEILING)
 }
 
 /// Build the 3-effect kernel over `registry`. Returns the table and
@@ -620,8 +664,373 @@ pub fn guest_limits() -> ResourceLimits {
     ResourceLimits {
         memory_bytes: 32 * 1024 * 1024,
         wall_time: Duration::from_secs(2),
-        max_effect_calls: 100,
+        max_effect_calls: HOST_MAX_CALLS_CEILING,
     }
+}
+
+/// Statements that are not expressions: a final statement starting
+/// with one of these keywords is never rewritten into a `return`.
+const NON_EXPRESSION_KEYWORDS: &[&str] = &[
+    "return", "const", "let", "var", "function", "class", "if", "for", "while", "do", "switch",
+    "try", "throw", "break", "continue", "debugger", "import", "export",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Normal,
+    SingleQuoted,
+    DoubleQuoted,
+    Template,
+    LineComment,
+    BlockComment,
+}
+
+/// Whether the significant token at/after `from` continues the
+/// statement whose top-level `}` just closed (`else` / `catch` /
+/// `finally` / `while`, a member/call/index continuation, an
+/// operator, …), as opposed to starting a new statement.
+fn next_is_continuation(chars: &[(usize, char)], mut from: usize) -> bool {
+    while from < chars.len() {
+        let ch = chars[from].1;
+        let next = chars.get(from + 1).map(|(_, next)| *next);
+        if ch == '/' && next == Some('/') {
+            from += 2;
+            while from < chars.len() && chars[from].1 != '\n' {
+                from += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            from += 2;
+            while from < chars.len()
+                && !(chars[from].1 == '*' && chars.get(from + 1).map(|(_, c)| *c) == Some('/'))
+            {
+                from += 1;
+            }
+            from = (from + 2).min(chars.len());
+            continue;
+        }
+        if ch.is_whitespace() {
+            from += 1;
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let mut end = from;
+            while end < chars.len() {
+                let current = chars[end].1;
+                if current.is_alphanumeric() || current == '_' || current == '$' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let word: String = chars[from..end]
+                .iter()
+                .map(|(_, current)| *current)
+                .collect();
+            return matches!(
+                word.as_str(),
+                "else" | "catch" | "finally" | "while" | "instanceof" | "in"
+            );
+        }
+        return matches!(
+            ch,
+            '.' | '('
+                | '['
+                | '`'
+                | ';'
+                | ','
+                | ':'
+                | '?'
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '<'
+                | '>'
+                | '='
+                | '!'
+                | '&'
+                | '|'
+                | '^'
+        );
+    }
+    false
+}
+
+/// REPL-style last-expression return, as a pure rewrite.
+///
+/// Scans top-level JS statements (respecting `{}`, `()`, `[]`,
+/// `'...'`, `"..."`, `` `...` `` including `${...}`, `//...`, and
+/// `/*...*/`) to locate the final non-empty top-level statement.
+/// When that statement does not start with a non-expression keyword
+/// ([`NON_EXPRESSION_KEYWORDS`] plus `async function`) and is not a
+/// `{ ... }` block, returns the code with the final statement
+/// (trailing `;` stripped) wrapped as `return (<stmt>);`, so
+/// expression-final scripts (REPL style) produce that expression as
+/// their value while `return` stays optional. Otherwise returns
+/// `None`. Callers must fall back to the original code when the
+/// rewritten form fails to load, which makes the rewrite safe for
+/// the odd shapes a lightweight scanner cannot classify.
+pub fn rewrite_implicit_return(code: &str) -> Option<String> {
+    if code.trim().is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = code.char_indices().collect();
+    let mut stack: Vec<ScanMode> = vec![ScanMode::Normal];
+    // One brace counter per open `${...}` template interpolation.
+    let mut interp_braces: Vec<usize> = Vec::new();
+    let (mut brace_depth, mut paren_depth, mut bracket_depth) = (0usize, 0usize, 0usize);
+    let mut stmt_start: Option<usize> = None;
+    let mut last_stmt: Option<(usize, usize)> = None;
+    // Byte end of the last significant (non-whitespace, non-comment)
+    // character seen so far: excludes trailing whitespace/comments
+    // and a terminating top-level `;` from a statement's core text.
+    let mut sig_end = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (idx, ch) = chars[i];
+        let next = chars.get(i + 1).map(|(_, current)| *current);
+        let ch_len = ch.len_utf8();
+        match stack.last().copied().unwrap_or(ScanMode::Normal) {
+            ScanMode::LineComment => {
+                if ch == '\n' {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            ScanMode::BlockComment => {
+                if ch == '*' && next == Some('/') {
+                    stack.pop();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ScanMode::SingleQuoted | ScanMode::DoubleQuoted => {
+                let quote = if stack.last() == Some(&ScanMode::SingleQuoted) {
+                    '\''
+                } else {
+                    '"'
+                };
+                sig_end = idx + ch_len;
+                if ch == '\\' {
+                    if let Some(&(next_idx, next_ch)) = chars.get(i + 1) {
+                        sig_end = next_idx + next_ch.len_utf8();
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == quote {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            ScanMode::Template => {
+                sig_end = idx + ch_len;
+                if ch == '\\' {
+                    if let Some(&(next_idx, next_ch)) = chars.get(i + 1) {
+                        sig_end = next_idx + next_ch.len_utf8();
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == '`' {
+                    stack.pop();
+                    i += 1;
+                    continue;
+                }
+                if ch == '$' && next == Some('{') {
+                    if let Some(&(brace_idx, brace_ch)) = chars.get(i + 1) {
+                        sig_end = brace_idx + brace_ch.len_utf8();
+                    }
+                    stack.push(ScanMode::Normal);
+                    interp_braces.push(0);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            ScanMode::Normal => {
+                if ch == '/' && next == Some('/') {
+                    stack.push(ScanMode::LineComment);
+                    i += 2;
+                    continue;
+                }
+                if ch == '/' && next == Some('*') {
+                    stack.push(ScanMode::BlockComment);
+                    i += 2;
+                    continue;
+                }
+                if ch.is_whitespace() {
+                    // ASI heuristic: a newline at top level ends the
+                    // current statement when the previous significant
+                    // token can end one and the next token cannot
+                    // continue it (`const x = 5\nx`, `foo()\nbar()`).
+                    // Continuations (member/call/index/operator/
+                    // else/catch/…) and incomplete lines (prev token
+                    // is an operator or opener) never split.
+                    if ch == '\n'
+                        && stack.len() == 1
+                        && brace_depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                    {
+                        if let Some(start) = stmt_start {
+                            let prev = code[..sig_end].chars().next_back();
+                            let can_end = prev.is_some_and(|prev| {
+                                prev.is_alphanumeric()
+                                    || matches!(prev, '_' | '$' | ')' | ']' | '\'' | '"' | '`')
+                            });
+                            if can_end && sig_end > start && !next_is_continuation(&chars, i + 1) {
+                                last_stmt = Some((start, sig_end));
+                                stmt_start = None;
+                            }
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                let top_level = stack.len() == 1;
+                if top_level && stmt_start.is_none() {
+                    stmt_start = Some(idx);
+                }
+                // Inside a `${...}` interpolation: track only the
+                // interpolation's own braces; outer depths (and the
+                // statement being built) are untouched.
+                if !interp_braces.is_empty() && !top_level {
+                    sig_end = idx + ch_len;
+                    match ch {
+                        '{' => {
+                            if let Some(counter) = interp_braces.last_mut() {
+                                *counter += 1;
+                            }
+                        }
+                        '}' => {
+                            let counter = interp_braces.last().copied().unwrap_or(0);
+                            if counter == 0 {
+                                interp_braces.pop();
+                                stack.pop();
+                            } else if let Some(counter) = interp_braces.last_mut() {
+                                *counter -= 1;
+                            }
+                        }
+                        '\'' => stack.push(ScanMode::SingleQuoted),
+                        '"' => stack.push(ScanMode::DoubleQuoted),
+                        '`' => stack.push(ScanMode::Template),
+                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                match ch {
+                    '\'' => {
+                        sig_end = idx + ch_len;
+                        stack.push(ScanMode::SingleQuoted);
+                    }
+                    '"' => {
+                        sig_end = idx + ch_len;
+                        stack.push(ScanMode::DoubleQuoted);
+                    }
+                    '`' => {
+                        sig_end = idx + ch_len;
+                        stack.push(ScanMode::Template);
+                    }
+                    '{' => {
+                        brace_depth += 1;
+                        sig_end = idx + ch_len;
+                    }
+                    '}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        sig_end = idx + ch_len;
+                        if top_level
+                            && brace_depth == 0
+                            && paren_depth == 0
+                            && bracket_depth == 0
+                            && !next_is_continuation(&chars, i + 1)
+                        {
+                            if let Some(start) = stmt_start.take() {
+                                last_stmt = Some((start, sig_end));
+                            }
+                        }
+                    }
+                    '(' => {
+                        paren_depth += 1;
+                        sig_end = idx + ch_len;
+                    }
+                    ')' => {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        sig_end = idx + ch_len;
+                    }
+                    '[' => {
+                        bracket_depth += 1;
+                        sig_end = idx + ch_len;
+                    }
+                    ']' => {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        sig_end = idx + ch_len;
+                    }
+                    ';' if top_level
+                        && brace_depth == 0
+                        && paren_depth == 0
+                        && bracket_depth == 0 =>
+                    {
+                        if let Some(start) = stmt_start.take() {
+                            if sig_end > start {
+                                last_stmt = Some((start, sig_end));
+                            }
+                        }
+                    }
+                    _ => {
+                        sig_end = idx + ch_len;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    let (start, end) = match stmt_start {
+        Some(start) if sig_end > start => (start, sig_end),
+        _ => last_stmt?,
+    };
+    if start >= end || end > code.len() {
+        return None;
+    }
+    let mut core = code[start..end].trim_end();
+    while let Some(stripped) = core.strip_suffix(';') {
+        core = stripped.trim_end();
+    }
+    if core.is_empty() || core.starts_with('{') {
+        return None;
+    }
+    let mut words = core.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    let first_word: String = first
+        .chars()
+        .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+        .collect();
+    if NON_EXPRESSION_KEYWORDS.contains(&first_word.as_str()) {
+        return None;
+    }
+    if first_word == "async" {
+        // `async function ...` is a declaration; a bare `async`
+        // (arrow) expression is still an expression.
+        if let Some(second) = words.next() {
+            let second_word: String = second
+                .chars()
+                .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+                .collect();
+            if second_word == "function" {
+                return None;
+            }
+        }
+    }
+    Some(format!("{}return ({});", &code[..start], core))
 }
 
 fn script_envelope(
@@ -721,6 +1130,123 @@ fn guest_execution_error(raw: &str) -> String {
     }
 }
 
+/// Find the user-code line a load error most likely refers to, if
+/// one can be identified. QuickJS load errors reaching us carry no
+/// line number, so this is a heuristic over the *user* code only:
+/// a single non-empty line is unambiguous; otherwise a quoted token
+/// in the error message (`unexpected token ...: ';'`) or a
+/// `variable name expected` shape (`const = ...`) pinpoints a line.
+/// Internal wrapper lines are never consulted, so wrapper
+/// boilerplate can never leak into a guest-facing message.
+fn guest_error_user_line(error: &str, user_code: &str) -> Option<(usize, String)> {
+    let lines: Vec<(usize, &str)> = user_code
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    if lines.len() == 1 {
+        let (number, line) = lines[0];
+        return Some((number, line.trim().to_string()));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    // Quoted tokens in the error, longest first (a multi-character
+    // token is far more specific than `';'`).
+    let mut tokens: Vec<String> = Vec::new();
+    let mut rest = error;
+    while let Some(open) = rest.find('\'') {
+        match rest[open + 1..].find('\'') {
+            Some(close_rel) => {
+                let token = &rest[open + 1..open + 1 + close_rel];
+                if !token.is_empty() && !tokens.iter().any(|seen| seen == token) {
+                    tokens.push(token.to_string());
+                }
+                rest = &rest[open + 1 + close_rel + 1..];
+            }
+            None => break,
+        }
+    }
+    tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+    for token in &tokens {
+        if token.chars().count() > 1 {
+            if let Some(&(number, line)) =
+                lines.iter().find(|(_, line)| line.contains(token.as_str()))
+            {
+                return Some((number, line.trim().to_string()));
+            }
+        }
+    }
+    if error.contains("variable name expected") {
+        for &(number, line) in &lines {
+            let trimmed = line.trim_start();
+            for keyword in ["const", "let", "var"] {
+                if let Some(after) = trimmed.strip_prefix(keyword) {
+                    let after = after.trim_start();
+                    if !after.is_empty()
+                        && after
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| !(ch.is_alphabetic() || ch == '_' || ch == '$'))
+                    {
+                        return Some((number, line.trim().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    for token in &tokens {
+        if let Some(&(number, line)) = lines
+            .iter()
+            .rev()
+            .find(|(_, line)| line.contains(token.as_str()))
+        {
+            return Some((number, line.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// Format a guest module-load failure cleanly:
+/// `run_script: guest load failed: <cause>` with the offending
+/// user-code line appended when one can be identified (`at line
+/// <n>: <snippet>`). The `load failed: module '…':` chain Clay
+/// wraps around the QuickJS message is stripped, and internal
+/// wrapper boilerplate lines are never included (the snippet comes
+/// from the user code alone).
+fn format_guest_load_error(raw: &str, user_code: &str) -> String {
+    let mut message = raw.trim();
+    loop {
+        if let Some(rest) = message.strip_prefix("load failed:") {
+            message = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = message.strip_prefix("module '") {
+            match rest.find("':") {
+                Some(end) => {
+                    message = rest[end + 2..].trim_start();
+                    continue;
+                }
+                None => break,
+            }
+        }
+        break;
+    }
+    let message = if message.is_empty() {
+        raw.trim()
+    } else {
+        message
+    };
+    match guest_error_user_line(message, user_code) {
+        Some((number, snippet)) => {
+            let snippet: String = snippet.chars().take(200).collect();
+            format!("run_script: guest load failed: {message} at line {number}: {snippet}")
+        }
+        None => format!("run_script: guest load failed: {message}"),
+    }
+}
+
 /// Sanitize one namespace segment into a valid JS identifier
 /// (`-` and friends become `_`; a leading digit gets a `_` prefix).
 /// The exact `"<server>/<tool>"` string is still what gets passed to
@@ -750,21 +1276,44 @@ fn sanitize_ident(segment: &str) -> String {
 /// args)` — i.e. it routes through the parent `policy` slot and the
 /// `call` effect exactly like a direct `tools.call`. Built-in (non-`/`)
 /// tool names are not part of the `mcp` namespace.
+///
+/// Both names work for every segment: the sanitized JS identifier
+/// (`mcp.my_server.list_issues`) and the exact raw name via bracket
+/// access (`mcp["my-server"]["list-issues"]`, in any mix). The proxy
+/// targets only carry the sanitized keys, so `Object.keys(mcp)`
+/// stays clean; raw names resolve through alias maps in the `get`
+/// trap before the helpful unknown-name `TypeError`.
 fn mcp_namespace_js(tool_names: &[String]) -> String {
     // sanitized server -> sanitized tool -> exact namespaced name
     let mut servers: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    // raw server -> sanitized server
+    let mut server_aliases: BTreeMap<String, String> = BTreeMap::new();
+    // sanitized server -> (raw tool -> sanitized tool)
+    let mut tool_aliases: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for name in tool_names {
         let Some((server, tool)) = name.split_once('/') else {
             continue;
         };
-        servers
-            .entry(sanitize_ident(server))
+        let sanitized_server = sanitize_ident(server);
+        let sanitized_tool = sanitize_ident(tool);
+        server_aliases
+            .entry(server.to_string())
+            .or_insert_with(|| sanitized_server.clone());
+        tool_aliases
+            .entry(sanitized_server.clone())
             .or_default()
-            .insert(sanitize_ident(tool), name.clone());
+            .entry(tool.to_string())
+            .or_insert_with(|| sanitized_tool.clone());
+        servers
+            .entry(sanitized_server)
+            .or_default()
+            .insert(sanitized_tool, name.clone());
     }
     let server_names: Vec<&str> = servers.keys().map(String::as_str).collect();
     let server_names_literal =
         serde_json::to_string(&server_names).expect("server names serialize as JSON");
+    let server_aliases_literal =
+        serde_json::to_string(&server_aliases).expect("server aliases serialize as JSON");
     // The targets stay frozen (so every server/tool object is
     // read-only and `Object.isFrozen` holds through the proxy), but
     // `mcp` itself is a Proxy around the frozen target: reading an
@@ -772,16 +1321,18 @@ fn mcp_namespace_js(tool_names: &[String]) -> String {
     // what is available instead of silently yielding `undefined`,
     // while write/delete traps stay read-only. No `ownKeys` trap:
     // the default forwards to the target, so `Object.keys(mcp)`
-    // still lists exactly the available servers.
+    // still lists exactly the available (sanitized) servers, even
+    // though raw names also resolve through the alias map.
     let mut js = String::from(
-        "const __codemode_mcp_wrap = (target, kind, names) => new Proxy(target, {\n\
+        "const __codemode_mcp_wrap = (target, kind, names, aliases) => new Proxy(target, {\n\
          get(t, prop) {\n\
          if (typeof prop === \"symbol\") { return Reflect.get(t, prop); }\n\
          if (Object.prototype.hasOwnProperty.call(t, prop)) { return Reflect.get(t, prop); }\n\
+         if (aliases && Object.prototype.hasOwnProperty.call(aliases, prop)) { const aliased = aliases[prop]; if (Object.prototype.hasOwnProperty.call(t, aliased)) { return Reflect.get(t, aliased); } }\n\
          if (prop === \"then\" || prop === \"toJSON\") { return undefined; }\n\
          if (prop in t) { return Reflect.get(t, prop); }\n\
          const available = names.length ? names.join(\", \") : \"(none)\";\n\
-         throw new TypeError(\"unknown mcp \" + kind + \" '\" + String(prop) + \"': available \" + kind + \"s are \" + available + \"; names sanitize '-' -> '_' (e.g. my-server/list-issues is mcp.my_server.list_issues)\");\n\
+         throw new TypeError(\"unknown mcp \" + kind + \" '\" + String(prop) + \"': available \" + kind + \"s are \" + available + \"; names sanitize '-' -> '_' (e.g. my-server/list-issues is mcp.my_server.list_issues, or mcp[\\\"my-server\\\"][\\\"list-issues\\\"])\");\n\
          },\n\
          set(t, prop) { throw new TypeError(\"mcp is read-only: cannot set '\" + String(prop) + \"'\"); },\n\
          defineProperty(t, prop) { throw new TypeError(\"mcp is read-only: cannot define '\" + String(prop) + \"'\"); },\n\
@@ -801,56 +1352,100 @@ fn mcp_namespace_js(tool_names: &[String]) -> String {
         js.push_str("}),\n");
     }
     js.push_str("};\n");
+    for server in &server_names {
+        let aliases = tool_aliases.get(*server).cloned().unwrap_or_default();
+        let aliases_literal =
+            serde_json::to_string(&aliases).expect("tool aliases serialize as JSON");
+        js.push_str(&format!(
+            "__codemode_mcp_target[{server_json}] = __codemode_mcp_wrap(__codemode_mcp_target[{server_json}], \"tool\", Object.keys(__codemode_mcp_target[{server_json}]), {aliases_literal});\n",
+            server_json =
+                serde_json::to_string(server).expect("server name serializes as JSON"),
+            aliases_literal = aliases_literal,
+        ));
+    }
     js.push_str(&format!(
-        "for (const __codemode_srv of {server_names_literal}) {{\n\
-         __codemode_mcp_target[__codemode_srv] = __codemode_mcp_wrap(__codemode_mcp_target[__codemode_srv], \"tool\", Object.keys(__codemode_mcp_target[__codemode_srv]));\n\
-         }}\n\
-         Object.freeze(__codemode_mcp_target);\n\
-         const mcp = __codemode_mcp_wrap(__codemode_mcp_target, \"server\", {server_names_literal});\n"
+        "Object.freeze(__codemode_mcp_target);\n\
+         const mcp = __codemode_mcp_wrap(__codemode_mcp_target, \"server\", {server_names_literal}, {server_aliases_literal});\n"
     ));
     js
 }
 
 /// Wrap guest code as the default export of a throwaway module. The
 /// guest body runs inside an async arrow function so it may use
-/// `await`, `return <json>;`, `tools.call(name, args)`, the frozen
-/// `mcp.<server>.<tool>(args)` proxy, and a local
+/// `await`, `return <json>;`, `tools.call(name, args)`,
+/// `search(query)` / `tools.search(query)` (routed through the
+/// parent's `discover` slot via the internal `tool_search` effect),
+/// the frozen `mcp.<server>.<tool>(args)` proxy, and a local
 /// `console` whose `log`/`warn`/`error` append to `logs`. Guest
 /// errors are caught here and reported in the internal envelope
 /// (`{value, logs, error}`) so the host can build the ScriptResult.
+///
+/// `tools.call` and `tools.search` track `__inFlight`: when the
+/// guest IIFE resolves with calls still pending (the script forgot
+/// an `await`), a warning line is pushed into `logs`.
 fn wrap_guest_code(code: &str, tool_names: &[String]) -> String {
-    let mut source = String::with_capacity(code.len() + 1024);
+    let mut source = String::with_capacity(code.len() + 2048);
     source.push_str(
         "export default async function main(input, effects) {\n\
          const logs = [];\n\
+         let __inFlight = 0;\n\
          const __fmt = (a) => { if (typeof a === \"string\") { return a; } \
            try { const s = JSON.stringify(a); return s === undefined ? String(a) : s; } \
            catch (e) { return String(a); } };\n\
+         const __clean_msg = (e) => {\n\
+           let msg = (e && e.message !== undefined && e.message !== null) ? String(e.message) : String(e);\n\
+           for (;;) {\n\
+             const trimmed = msg.replace(/^\\s+/, \"\");\n\
+             if (trimmed.startsWith(\"invoke failed:\")) { msg = trimmed.slice(\"invoke failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
+             if (trimmed.startsWith(\"policy invoke for tool '\")) {\n\
+               const end = trimmed.indexOf(\"' failed:\");\n\
+               if (end >= 0) { msg = trimmed.slice(end + \"' failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
+             }\n\
+             msg = trimmed;\n\
+             break;\n\
+           }\n\
+           return msg;\n\
+         };\n\
+         const __search_query = (q) => {\n\
+           if (q === undefined || q === null) { return \"\"; }\n\
+           if (typeof q === \"string\") { return q; }\n\
+           if (typeof q === \"object\") {\n\
+             if (q.query === undefined || q.query === null) { return \"\"; }\n\
+             if (typeof q.query === \"string\") { return q.query; }\n\
+           }\n\
+           throw new TypeError(\"search: query must be a string or { query: string }\");\n\
+         };\n\
          const console = {\n\
            log: (...args) => { logs.push(args.map(__fmt).join(\" \")); },\n\
            warn: (...args) => { logs.push(args.map(__fmt).join(\" \")); },\n\
            error: (...args) => { logs.push(args.map(__fmt).join(\" \")); }\n\
          };\n\
          const tools = Object.freeze({\n\
-           call: async (name, args) => {\n\
-             try {\n\
-               return await effects.tool_call({ tool: name, args: args === undefined ? null : args });\n\
-             } catch (e) {\n\
-               let msg = (e && e.message !== undefined && e.message !== null) ? String(e.message) : String(e);\n\
-               for (;;) {\n\
-                 const trimmed = msg.replace(/^\\s+/, \"\");\n\
-                 if (trimmed.startsWith(\"invoke failed:\")) { msg = trimmed.slice(\"invoke failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
-                 if (trimmed.startsWith(\"policy invoke for tool '\")) {\n\
-                   const end = trimmed.indexOf(\"' failed:\");\n\
-                   if (end >= 0) { msg = trimmed.slice(end + \"' failed:\".length).replace(/^\\s+/, \"\"); continue; }\n\
-                 }\n\
-                 msg = trimmed;\n\
-                 break;\n\
+           call: (name, args) => {\n\
+             __inFlight += 1;\n\
+             const __pending = (async () => {\n\
+               try {\n\
+                 return await effects.tool_call({ tool: name, args: args === undefined ? null : args });\n\
+               } catch (e) {\n\
+                 throw new Error(__clean_msg(e));\n\
                }\n\
-               throw new Error(msg);\n\
-             }\n\
+             })();\n\
+             return __pending.finally(() => { __inFlight -= 1; });\n\
+           },\n\
+           search: (query) => {\n\
+             __inFlight += 1;\n\
+             const __pending = (async () => {\n\
+               try {\n\
+                 return await effects.tool_search({ query: __search_query(query) });\n\
+               } catch (e) {\n\
+                 if (e instanceof TypeError) { throw e; }\n\
+                 throw new Error(__clean_msg(e));\n\
+               }\n\
+             })();\n\
+             return __pending.finally(() => { __inFlight -= 1; });\n\
            }\n\
-         });\n",
+         });\n\
+         const search = (query) => tools.search(query);\n",
     );
     source.push_str(&mcp_namespace_js(tool_names));
     source.push_str(
@@ -860,6 +1455,7 @@ fn wrap_guest_code(code: &str, tool_names: &[String]) -> String {
     source.push_str(code);
     source.push_str(
         "\n         })();\n\
+           if (__inFlight > 0) { logs.push(\"warning: \" + __inFlight + \" un-awaited tool/search call(s) still pending when script finished; add 'await' to capture results\"); }\n\
            return { value: __value === undefined ? null : __value, logs: logs, error: null };\n\
          } catch (e) {\n\
            const message = (e && e.message !== undefined && e.message !== null) ? String(e.message) : String(e);\n\
@@ -942,110 +1538,220 @@ async fn run_script(
         )
     };
 
-    let guest_table = EffectTable::new(100);
-    {
-        let parent_slot = parent.clone();
-        let counter = Arc::clone(&tool_calls);
-        let tool_call_effect = match effect_name("tool_call") {
-            Ok(name) => name,
-            Err(error) => return Ok(fail(format!("run_script: {error}"))),
-        };
-        let tool_call_capability = match capability_id("tool-call") {
-            Ok(id) => id,
-            Err(error) => return Ok(fail(format!("run_script: {error}"))),
-        };
-        if let Err(error) = guest_table.register(
-            EffectSpec::new(
-                tool_call_effect,
-                tool_call_capability,
-                call_input_schema(),
-                json!({}),
-                RollbackClass::NonRollbackable,
-            ),
-            async_effect_handler(move |call_input: Value| {
-                let parent_slot = parent_slot.clone();
-                let counter = Arc::clone(&counter);
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    let tool = call_input
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            Error::InvokeFailed(
-                                "tool_call: input.tool must be a string".to_string(),
-                            )
-                        })?
-                        .to_string();
-                    let args = call_input.get("args").cloned().unwrap_or(Value::Null);
-                    let runtime = parent_slot.get().ok_or_else(|| {
-                        Error::InvokeFailed(
-                            "run_script: parent runtime is not wired (RuntimeSlot empty)"
-                                .to_string(),
-                        )
-                    })?;
-                    runtime
-                        .invoke(&base::policy_id(), json!({"tool": tool, "args": args}))
-                        .await
-                        .map_err(|error| {
-                            Error::InvokeFailed(format_tool_failure(&tool, &error.to_string()))
-                        })
-                }
-            }),
-        ) {
-            return Ok(fail(format!(
-                "run_script: guest effect registration failed: {error}"
-            )));
-        }
-    }
+    // Guest budget attenuation: an `execute` plugin may pass
+    // `timeout_ms` / `max_calls` to narrow (never widen) this
+    // script's limits. Both clamp to the host ceilings here and are
+    // applied to the guest EffectTable, the guest slot budget, and
+    // the isolate ResourceLimits below.
+    let timeout_ms = clamped_timeout_ms(&input);
+    let max_calls = clamped_max_calls(&input);
 
     let main_id = match ModuleId::new("main") {
         Ok(id) => id,
         Err(error) => return Ok(fail(format!("run_script: {error}"))),
     };
-    let tool_call_grant_effect = match effect_name("tool_call") {
-        Ok(name) => name,
-        Err(error) => return Ok(fail(format!("run_script: {error}"))),
-    };
-    let guest_slot = match Slot::new(
-        main_id.clone(),
-        Module::js(main_id.clone(), wrap_guest_code(&code, &tool_names)),
-        json!({}),
-        json!({}),
-        vec![CapabilityGrant::new(tool_call_grant_effect, json!(null))],
-        100,
-    ) {
-        Ok(slot) => slot,
-        Err(error) => {
-            return Ok(fail(format!("run_script: guest slot failed: {error}")));
-        }
-    };
-    let guest_base = match Base::new(vec![guest_slot]) {
-        Ok(base) => base,
-        Err(error) => {
-            return Ok(fail(format!("run_script: guest base failed: {error}")));
-        }
-    };
-    let stack = match compose(&guest_base, &[]) {
-        Ok(composed) => Arc::new(composed),
-        Err(error) => {
-            return Ok(fail(format!("run_script: guest compose failed: {error}")));
-        }
-    };
 
-    let isolate = QuickJsIsolate::new();
-    let generation = match isolate.load(stack, guest_table, guest_limits()).await {
-        Ok(generation) => generation,
-        Err(error) => {
-            return Ok(script_envelope(
-                false,
-                Value::Null,
-                Vec::new(),
-                Some(format!("run_script: guest load failed: {error}")),
-                elapsed_ms(),
-                tool_calls.load(Ordering::SeqCst),
-            ));
-        }
+    // REPL-style return candidates: try the rewritten form first
+    // (when the final statement is an expression); if QuickJS
+    // rejects it at load, automatically fall back to the original
+    // code. The original is the last candidate, so a load failure
+    // there is the failure reported (with a user-line snippet).
+    let candidates: Vec<String> = match rewrite_implicit_return(&code) {
+        Some(rewritten) => vec![rewritten, code.clone()],
+        None => vec![code.clone()],
     };
+    let mut generation = None;
+    let mut load_error: Option<String> = None;
+    for candidate in &candidates {
+        let guest_table = EffectTable::new(max_calls);
+        {
+            let parent_slot = parent.clone();
+            let counter = Arc::clone(&tool_calls);
+            let tool_call_effect = match effect_name("tool_call") {
+                Ok(name) => name,
+                Err(error) => return Ok(fail(format!("run_script: {error}"))),
+            };
+            let tool_call_capability = match capability_id("tool-call") {
+                Ok(id) => id,
+                Err(error) => return Ok(fail(format!("run_script: {error}"))),
+            };
+            if let Err(error) = guest_table.register(
+                EffectSpec::new(
+                    tool_call_effect,
+                    tool_call_capability,
+                    call_input_schema(),
+                    json!({}),
+                    RollbackClass::NonRollbackable,
+                ),
+                async_effect_handler(move |call_input: Value| {
+                    let parent_slot = parent_slot.clone();
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let tool = call_input
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                Error::InvokeFailed(
+                                    "tool_call: input.tool must be a string".to_string(),
+                                )
+                            })?
+                            .to_string();
+                        let args = call_input.get("args").cloned().unwrap_or(Value::Null);
+                        let runtime = parent_slot.get().ok_or_else(|| {
+                            Error::InvokeFailed(
+                                "run_script: parent runtime is not wired (RuntimeSlot empty)"
+                                    .to_string(),
+                            )
+                        })?;
+                        runtime
+                            .invoke(&base::policy_id(), json!({"tool": tool, "args": args}))
+                            .await
+                            .map_err(|error| {
+                                Error::InvokeFailed(format_tool_failure(&tool, &error.to_string()))
+                            })
+                    }
+                }),
+            ) {
+                return Ok(fail(format!(
+                    "run_script: guest effect registration failed: {error}"
+                )));
+            }
+        }
+        {
+            // In-script search: a second internal guest effect on
+            // the same table (same budget) and the same tool_calls
+            // counter, routed through the parent's `discover` slot
+            // so active discover plugins shape it identically to an
+            // outer `codemode search`.
+            let parent_slot = parent.clone();
+            let counter = Arc::clone(&tool_calls);
+            let tool_search_effect = match effect_name("tool_search") {
+                Ok(name) => name,
+                Err(error) => return Ok(fail(format!("run_script: {error}"))),
+            };
+            let tool_search_capability = match capability_id("tool-search") {
+                Ok(id) => id,
+                Err(error) => return Ok(fail(format!("run_script: {error}"))),
+            };
+            if let Err(error) = guest_table.register(
+                EffectSpec::new(
+                    tool_search_effect,
+                    tool_search_capability,
+                    json!({
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                    json!({}),
+                    RollbackClass::Idempotent,
+                ),
+                async_effect_handler(move |search_input: Value| {
+                    let parent_slot = parent_slot.clone();
+                    let counter = Arc::clone(&counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let query = search_input
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                Error::InvokeFailed(
+                                    "tool_search: input.query must be a string".to_string(),
+                                )
+                            })?
+                            .to_string();
+                        let runtime = parent_slot.get().ok_or_else(|| {
+                            Error::InvokeFailed(
+                                "run_script: parent runtime is not wired (RuntimeSlot empty)"
+                                    .to_string(),
+                            )
+                        })?;
+                        runtime
+                            .invoke(&base::discover_id(), json!({"query": query}))
+                            .await
+                            .map_err(|error| {
+                                Error::InvokeFailed(clean_guest_error(&error.to_string()))
+                            })
+                    }
+                }),
+            ) {
+                return Ok(fail(format!(
+                    "run_script: guest effect registration failed: {error}"
+                )));
+            }
+        }
+
+        let tool_call_grant_effect = match effect_name("tool_call") {
+            Ok(name) => name,
+            Err(error) => return Ok(fail(format!("run_script: {error}"))),
+        };
+        let tool_search_grant_effect = match effect_name("tool_search") {
+            Ok(name) => name,
+            Err(error) => return Ok(fail(format!("run_script: {error}"))),
+        };
+        let guest_slot = match Slot::new(
+            main_id.clone(),
+            Module::js(main_id.clone(), wrap_guest_code(candidate, &tool_names)),
+            json!({}),
+            json!({}),
+            vec![
+                CapabilityGrant::new(tool_call_grant_effect, json!(null)),
+                CapabilityGrant::new(tool_search_grant_effect, json!(null)),
+            ],
+            max_calls,
+        ) {
+            Ok(slot) => slot,
+            Err(error) => {
+                return Ok(fail(format!("run_script: guest slot failed: {error}")));
+            }
+        };
+        let guest_base = match Base::new(vec![guest_slot]) {
+            Ok(base) => base,
+            Err(error) => {
+                return Ok(fail(format!("run_script: guest base failed: {error}")));
+            }
+        };
+        let stack = match compose(&guest_base, &[]) {
+            Ok(composed) => Arc::new(composed),
+            Err(error) => {
+                return Ok(fail(format!("run_script: guest compose failed: {error}")));
+            }
+        };
+
+        let limits = ResourceLimits {
+            memory_bytes: 32 * 1024 * 1024,
+            wall_time: Duration::from_millis(timeout_ms),
+            max_effect_calls: max_calls,
+        };
+        let isolate = QuickJsIsolate::new();
+        match isolate.load(stack, guest_table, limits).await {
+            Ok(loaded) => {
+                generation = Some(loaded);
+                break;
+            }
+            Err(error) => {
+                load_error = Some(format_guest_load_error(&error.to_string(), &code));
+                continue;
+            }
+        }
+    }
+    let generation =
+        match generation {
+            Some(generation) => generation,
+            None => {
+                return Ok(script_envelope(
+                    false,
+                    Value::Null,
+                    Vec::new(),
+                    Some(load_error.unwrap_or_else(|| {
+                        "run_script: guest load failed: unknown error".to_string()
+                    })),
+                    elapsed_ms(),
+                    tool_calls.load(Ordering::SeqCst),
+                ));
+            }
+        };
 
     match generation.invoke(&main_id, Value::Null).await {
         Ok(envelope) => {
@@ -1178,5 +1884,196 @@ mod tests {
         assert_eq!(schema["properties"]["language"]["type"], json!("string"));
         assert_eq!(schema["properties"]["lang"]["type"], json!("string"));
         assert_eq!(schema["properties"]["code"]["type"], json!("string"));
+        // Guest-budget attenuation fields (handler-clamped).
+        assert_eq!(schema["properties"]["timeout_ms"]["type"], json!("integer"));
+        assert_eq!(schema["properties"]["max_calls"]["type"], json!("integer"));
+    }
+
+    #[test]
+    fn repl_rewrite_wraps_final_expression_statement() {
+        let some = |code: &str| rewrite_implicit_return(code);
+        assert_eq!(some("1+2"), Some("return (1+2);".to_string()));
+        assert_eq!(some("1+2;"), Some("return (1+2);".to_string()));
+        assert_eq!(
+            some("const x = 1; x + 1;"),
+            Some("const x = 1; return (x + 1);".to_string())
+        );
+        assert_eq!(some("undefined"), Some("return (undefined);".to_string()));
+        assert_eq!(
+            some("await tools.call(\"math_add\", {a: 1, b: 2})"),
+            Some("return (await tools.call(\"math_add\", {a: 1, b: 2}));".to_string())
+        );
+        // Strings, templates, and comments must not split statements:
+        // `;`/`}` inside them are not top-level terminators.
+        assert_eq!(
+            some("const s = \"a;b}\"; s"),
+            Some("const s = \"a;b}\"; return (s);".to_string())
+        );
+        assert_eq!(
+            some("const s = `a;b`; s;"),
+            Some("const s = `a;b`; return (s);".to_string())
+        );
+        assert_eq!(
+            some("// a; comment\n42;"),
+            Some("// a; comment\nreturn (42);".to_string())
+        );
+        assert_eq!(some("/* ; */ 42"), Some("/* ; */ return (42);".to_string()));
+        // An object literal inside a call is not a block statement.
+        assert_eq!(
+            some("foo({a: 1});"),
+            Some("return (foo({a: 1}));".to_string())
+        );
+        assert_eq!(some("x = {a: 1}"), Some("return (x = {a: 1});".to_string()));
+        // Trailing empty statements are skipped.
+        assert_eq!(some("1+1;;"), Some("return (1+1);".to_string()));
+        // Semicolon-less (ASI) statements split at top-level newlines.
+        assert_eq!(
+            some("const x = 5\nx"),
+            Some("const x = 5\nreturn (x);".to_string())
+        );
+        assert_eq!(
+            some("foo()\nbar()"),
+            Some("foo()\nreturn (bar());".to_string())
+        );
+        // Incomplete lines and member continuations do not split.
+        assert_eq!(some("const x =\n1"), None);
+        assert_eq!(some("const y = foo\n  .bar();"), None);
+    }
+
+    #[test]
+    fn repl_rewrite_skips_non_expression_final_statements() {
+        for code in [
+            "",
+            "   \n\t ",
+            "return 1;",
+            "const x = 1;",
+            "let x = 1;",
+            "var x = 1;",
+            "function f() { return 1; }",
+            "async function f() {}",
+            "class A {}",
+            "if (x) { 1; }",
+            "if (x) { 1; } else { 2; }",
+            "for (;;) { break; }",
+            "while (x) { 1; }",
+            "do { 1; } while (x);",
+            "switch (x) { case 1: break; }",
+            "try { 1; } catch (e) { 2; }",
+            "throw new Error(\"boom\");",
+            "break;",
+            "continue;",
+            "debugger;",
+            "import \"fs\";",
+            "export default 1;",
+            "{ console.log(1); }",
+            "{a: 1}",
+            "// only a comment",
+        ] {
+            assert_eq!(
+                rewrite_implicit_return(code),
+                None,
+                "should not rewrite {code:?}"
+            );
+        }
+        // But an expression after a declaration still rewrites.
+        assert_eq!(
+            rewrite_implicit_return("function f() { return 1; } f();"),
+            Some("function f() { return 1; } return (f());".to_string())
+        );
+    }
+
+    #[test]
+    fn guest_budget_attenuation_clamps_to_host_ceilings() {
+        assert_eq!(clamped_timeout_ms(&json!({})), 2000);
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": 250})), 250);
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": 1})), 1);
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": 2000})), 2000);
+        // Above the ceiling clamps down; below the floor clamps up.
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": 99999})), 2000);
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": 0})), 1);
+        assert_eq!(clamped_timeout_ms(&json!({"timeout_ms": -5})), 1);
+        assert_eq!(clamped_max_calls(&json!({})), 100);
+        assert_eq!(clamped_max_calls(&json!({"max_calls": 3})), 3);
+        assert_eq!(clamped_max_calls(&json!({"max_calls": 0})), 0);
+        assert_eq!(clamped_max_calls(&json!({"max_calls": 100})), 100);
+        assert_eq!(clamped_max_calls(&json!({"max_calls": 9999})), 100);
+        assert_eq!(clamped_max_calls(&json!({"max_calls": -1})), 0);
+        // The defaults are exactly the host ceilings.
+        let limits = guest_limits();
+        assert_eq!(limits.wall_time, Duration::from_millis(2000));
+        assert_eq!(limits.max_effect_calls, HOST_MAX_CALLS_CEILING);
+    }
+
+    #[test]
+    fn guest_load_error_is_clean_with_user_line_snippet() {
+        let message = format_guest_load_error(
+            "load failed: module 'clay:base/main': variable name expected",
+            "const = 3;",
+        );
+        assert_eq!(
+            message,
+            "run_script: guest load failed: variable name expected at line 1: const = 3;"
+        );
+        // Internal wrapper boilerplate never leaks into the message.
+        for boilerplate in [
+            "__codemode",
+            "export default",
+            "__inFlight",
+            "Object.freeze",
+        ] {
+            assert!(!message.contains(boilerplate), "{boilerplate}: {message}");
+        }
+        // Multi-line: the offending user line is pinpointed.
+        let message = format_guest_load_error(
+            "load failed: module 'clay:base/main': variable name expected",
+            "const x = 1;\nconst = 3;\nreturn x;",
+        );
+        assert!(message.contains("at line 2: const = 3;"), "{message}");
+        // No identifiable user line: clean message, no snippet.
+        let message =
+            format_guest_load_error("load failed: module 'clay:base/main': something broke", "");
+        assert_eq!(message, "run_script: guest load failed: something broke");
+    }
+
+    #[test]
+    fn mcp_namespace_supports_raw_and_sanitized_names() {
+        let js = mcp_namespace_js(&["my-server/list-issues".to_string()]);
+        // Raw-name alias maps for servers and for tools.
+        assert!(
+            js.contains("\"my-server\":\"my_server\""),
+            "server alias: {js}"
+        );
+        assert!(
+            js.contains("\"list-issues\":\"list_issues\""),
+            "tool alias: {js}"
+        );
+        // Targets still carry only the sanitized keys, so
+        // Object.keys(mcp) lists exactly the sanitized identifiers.
+        assert!(js.contains("my_server: Object.freeze({"), "{js}");
+        assert!(!js.contains("\"my-server\": Object.freeze"), "{js}");
+        // The helpful unknown-name error is preserved.
+        assert!(js.contains("unknown mcp "), "{js}");
+        assert!(js.contains("'-' -> '_'"), "{js}");
+    }
+
+    #[test]
+    fn guest_wrapper_exposes_search_and_tracks_inflight_calls() {
+        let wrapped = wrap_guest_code("return 1;", &[]);
+        assert!(wrapped.contains("let __inFlight = 0;"), "{wrapped}");
+        assert!(wrapped.contains("__inFlight += 1;"), "{wrapped}");
+        assert!(
+            wrapped.contains(".finally(() => { __inFlight -= 1; })"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("search: (query)"), "{wrapped}");
+        assert!(
+            wrapped.contains("const search = (query) => tools.search(query);"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("effects.tool_search"), "{wrapped}");
+        assert!(
+            wrapped.contains("un-awaited tool/search call(s) still pending"),
+            "{wrapped}"
+        );
     }
 }

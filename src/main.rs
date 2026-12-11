@@ -36,13 +36,20 @@ Commands:
                           `--file <path>` / `-f <path>` (read JS from a
                           file) — not both. Code may use
                           `await tools.call(name, args)`,
+                          `await search(query)` / `await tools.search(query)`
+                          (in-script search via the discover slot),
                           `await mcp.<server>.<tool>(args)` (downstream
                           servers, see `import`), and console.log.
-                          Use `return <value>;` to produce a value:
-                          expression-only scripts return `null` unless
-                          `return` is used. Default guest limits: 2s
-                          wall time, 32 MiB memory, 100 tool calls.
-                          (hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues)
+                          REPL-style: `return` is optional;
+                          the last expression returns automatically
+                          (explicit `return <value>;` also works), and
+                          `undefined` -> `null`. `--lang` passes
+                          through the execute slot: the base supports
+                          js/javascript, and language plugins may
+                          handle custom languages. Default guest
+                          limits: 2s wall time, 32 MiB memory,
+                          100 tool calls.
+                          (hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues; raw names also work via mcp[\"my-server\"][\"list-issues\"])
   import <path>           Import downstream stdio MCP servers from a client
                           config (mcpServers / mcp) into <state-dir>/servers.json;
                           codemode self-references and non-stdio entries are
@@ -222,18 +229,28 @@ Usage: codemode [--state-dir <path>] [--demo] execute <code>|-|--file <path> [-f
                           one argument, `-` (read JS from stdin), or
                           `--file <path>` / `-f <path>` (read JS from a
                           file) — not both.
-  --lang <language>       Script language. Only `js` / `javascript`
-                          (case-insensitive) are supported; any other
-                          value (e.g. `python`) is a usage error and
-                          exits 1.
+  --lang <language>       Script language, passed through the execute
+                          slot (any language name reaches the slot).
+                          The base `run_script` only supports
+                          `js` / `javascript` (case-insensitive): any
+                          other value (e.g. `python`) yields an
+                          `ok: false` ScriptResult envelope unless an
+                          execute plugin handles that language —
+                          language plugins can handle custom
+                          languages and forward to
+                          `prev({ code, language: \"js\" })`.
   --                      Pass code starting with `-` through as code.
 
 Code may use `await tools.call(name, args)`,
-`await mcp.<server>.<tool>(args)` (downstream servers, see `import`),
-and console.log. Use `return <value>;` to produce a value:
-expression-only scripts return `null` unless `return` is used.
+`await search(query)` / `await tools.search(query)` (in-script
+search via the discover slot; accepts an omitted query, a string,
+or `{ query }`), `await mcp.<server>.<tool>(args)` (downstream
+servers, see `import`), and console.log.
+REPL-style: `return` is optional;
+the last expression returns automatically (explicit `return <value>;` also works), and
+`undefined` -> `null`.
 Default guest limits: 2s wall time, 32 MiB memory, 100 tool calls.
-(hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues)
+(hyphens sanitize - -> _, e.g. my-server/list-issues -> mcp.my_server.list_issues; raw names also work via mcp[\"my-server\"][\"list-issues\"])
 Exit codes: guest/policy failures exit 0 with a
 `{ \"ok\": false, \"error\": \"...\" }` ScriptResult envelope on stdout;
 CLI/usage/runtime errors exit 1.
@@ -306,19 +323,20 @@ const SKILL_TEXT: &str = "\
 ## 1. Calling tools (Runtime AX)
 - `codemode search <query>` -> discovers tools (empty unless servers imported or `--demo`); multi-token queries match when every token appears in the tool name or description. Use `--` (`codemode search -- <query>`) for queries starting with `-`.
 - `codemode servers list` -> configured downstream servers from `<state-dir>/servers.json` (read-only, `(none)` when empty, secrets never expanded); `codemode servers remove <name>` (alias `rm`) removes one.
-- `codemode execute '<code>'` -> runs ES2020 JS in QuickJS (zero ambient fs/net/env); `--lang` accepts `js`/`JS`/`javascript` case-insensitively, and `--` (`codemode execute -- <code>`) passes code starting with `-` through:
+- `codemode execute '<code>'` -> runs ES2020 JS in QuickJS (zero ambient fs/net/env); `--lang` passes through the execute slot (any language name reaches the slot; the base supports `js`/`JS`/`javascript` case-insensitively, and language plugins can handle custom languages and forward to `prev({ code, language: \"js\" })`), and `--` (`codemode execute -- <code>`) passes code starting with `-` through:
   - Exit codes: `execute` exits `0` with `{ \"ok\": false, \"error\": \"...\" }` for guest/policy failures (ScriptResult envelope on stdout — parse the JSON), and exits `1` for CLI/usage/runtime errors.
   - `--demo` KV store: the CLI `--demo` KV store is per-process in-memory (each `codemode execute` CLI call is a fresh process, so `kv_put` does not persist across CLI calls); use `codemode mcp` (one long-lived process) or one `execute` script for multi-step KV.
   - Code source: exactly one of `'<code>'`, `-` (stdin: `codemode execute -`), or `--file <path>` / `-f <path>` (a JS file) — never both code and `--file`.
-  - Return/limits: use explicit `return <value>;` to produce a value; expression-only scripts (no `return`) return `null`. Default guest limits: 2s wall time, 32 MiB memory, 100 tool calls per script.
-  - Downstream MCP tools: `await mcp.<server>.<tool>(args)` (hyphens in server/tool names sanitize `-` -> `_`, e.g. `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`); an unknown `mcp.<server>` throws a `TypeError` listing the available servers, and `Object.keys(mcp)` lists them.
+  - Return/limits: REPL-style: `return` is optional; the last expression returns automatically (explicit `return <value>;` also works), and `undefined` -> `null`. Default guest limits: 2s wall time, 32 MiB memory, 100 tool calls per script. An execute plugin calling `effects.run_script` may attenuate them with `timeout_ms` (integer >= 1, clamped to the 2000 host ceiling) and `max_calls` (integer >= 0, clamped to the 100 host ceiling); limits can never be raised above the ceilings.
+  - Downstream MCP tools: `await mcp.<server>.<tool>(args)` (hyphens in server/tool names sanitize `-` -> `_`, e.g. `my-server/list-issues` is reached as `mcp.my_server.list_issues(args)`; exact raw names also work via `mcp[\"my-server\"][\"list-issues\"]`); an unknown `mcp.<server>` throws a `TypeError` listing the available servers, and `Object.keys(mcp)` lists them.
   - Any tool by id:       `await tools.call(\"<name>\", args)`
+  - In-script search:     `await search(query)` / `await tools.search(query)` -> the discover slot's `{ tools: [...] }` (accepts `undefined`/`\"\"`, a string like `\"kv\"`, or `{ query: \"kv\" }`); discover plugins shape it exactly like outer `codemode search`. Un-awaited `tools.call`/`tools.search` calls still pending when the script finishes produce a `warning: ... un-awaited tool/search call(s) ...` line in `logs`.
   - Parallel calls:       `await Promise.all([...])`; `console.log(...)` -> `logs[]`
 - `codemode inspect [--pretty] [--slot <id>]` -> JSON snapshot of active slots, grants, schemas, and admissions; `--slot <id>` prints only `slots.<id>`.
 
 ## 2. Authoring plugins (Evolutionary AX)
 A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one with `codemode plugin new <dir> --slot <discover|execute|policy|shape> [--name <name>] [--replaces]` (`--name <name>` sets the plugin name, default `<slot>/<dir>`; `--replaces` scaffolds a replaces plugin without `clay:prev`; exact slot schemas and a passing declared test pre-filled), verify it with `codemode plugin check <dir>`, then `codemode plugin install <dir>`:
-- Effect signatures: `effects.catalog({ query })` returns a **bare `ToolDescriptor[]` array** (whereas `prev(input)` returns `{ tools: ToolDescriptor[] }`); `effects.call({ tool, args })` returns the raw tool result; `effects.run_script({ code, language })` (also accepts `lang`) returns `{ ok, value, logs, error, stats }`. (The `execute` slot/CLI passes `{ language, code }`.)
+- Effect signatures: `effects.catalog({ query })` returns a **bare `ToolDescriptor[]` array** (whereas `prev(input)` returns `{ tools: ToolDescriptor[] }`); `effects.call({ tool, args })` returns the raw tool result; `effects.run_script({ code, language })` (also accepts `lang`, plus optional `timeout_ms` / `max_calls` guest-budget attenuation clamped to the 2000 ms / 100-call host ceilings) returns `{ ok, value, logs, error, stats }`. (The `execute` slot/CLI passes `{ language, code }`.)
 - Distribution: `codemode plugin list --available [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode plugin list` shows active plugins, one per line. `codemode plugin install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted. `codemode plugin check <dir>` runs the same admission checks (submit plus throwaway activation, so `plugin check` == `plugin install` for load failures such as syntax errors with `tests: []`) as a dry run, without persisting or installing. `CODEMODE_GITHUB_BASE` overrides the `github:` clone base: the clone URL is `<base>/<owner>/<repo>.git` (default `https://github.com/<owner>/<repo>.git`).
 - Lifecycle: `codemode plugin remove <name>` (alias `codemode plugin rm <name>`) deactivates an active plugin; previous definitions return.
 - Auto-discovery: `<dir>/<slot>.js` becomes module `<slot>`; `<dir>/test/check.js` becomes module `\"test/check\"` (relative path, `.js` stripped). Bare helper module IDs: `<dir>/helper.js` is imported as `import ... from \"helper\"` (relative path with `.js` stripped, not `./helper.js`).
@@ -389,11 +407,11 @@ async fn dispatch() -> Result<(), String> {
             if rest.len() > 1 {
                 return print_help_topic(&rest[1]);
             }
-            println!("{USAGE}");
+            println_stdout(USAGE)?;
             Ok(())
         }
         "--version" | "-V" => {
-            println!("codemode {}", env!("CARGO_PKG_VERSION"));
+            println_stdout(&format!("codemode {}", env!("CARGO_PKG_VERSION")))?;
             Ok(())
         }
         "search" => cmd_search(&state_dir, demo, &rest[1..]).await,
@@ -430,7 +448,7 @@ fn usage_for_help_topic(topic: &str) -> Option<&'static str> {
 fn print_help_topic(topic: &str) -> Result<(), String> {
     match usage_for_help_topic(topic) {
         Some(usage) => {
-            println!("{usage}");
+            println_stdout(usage)?;
             Ok(())
         }
         None => Err(format!(
@@ -470,7 +488,7 @@ fn plugin_subcommand_usage(subcommand: &str) -> &'static str {
 fn print_plugin_subcommand_help(subcommand: &str) -> Result<(), String> {
     match canonical_plugin_subcommand(subcommand) {
         Some(canonical) => {
-            println!("{}", plugin_subcommand_usage(canonical));
+            println_stdout(plugin_subcommand_usage(canonical))?;
             Ok(())
         }
         None => Err(format!(
@@ -556,11 +574,11 @@ fn unknown_flag_error(command: &str, _usage: &str, arg: &str) -> Option<String> 
 fn cmd_skill(args: &[String]) -> Result<(), String> {
     if has_help(args) {
         // `skill --help`: the dedicated concise skill usage.
-        println!("{SKILL_USAGE}");
+        println_stdout(SKILL_USAGE)?;
         return Ok(());
     }
     if args.is_empty() {
-        println!("{SKILL_TEXT}");
+        println_stdout(SKILL_TEXT)?;
         return Ok(());
     }
     let arg = &args[0];
@@ -651,7 +669,7 @@ fn parse_servers_args(args: &[String]) -> Result<ServersCommand, String> {
 fn cmd_servers(state_dir: &Path, args: &[String]) -> Result<(), String> {
     match parse_servers_args(args)? {
         ServersCommand::Help => {
-            println!("{SERVERS_USAGE}");
+            println_stdout(SERVERS_USAGE)?;
             Ok(())
         }
         ServersCommand::List => {
@@ -660,17 +678,21 @@ fn cmd_servers(state_dir: &Path, args: &[String]) -> Result<(), String> {
             // verbatim (never expanded).
             let servers = state::load_downstream_servers(state_dir)?;
             if servers.is_empty() {
-                println!("(none)");
+                println_stdout("(none)")?;
             } else {
                 for (name, def) in &servers {
-                    println!("{name}  {} ({} args)", def.command, def.args.len());
+                    println_stdout(&format!(
+                        "{name}  {} ({} args)",
+                        def.command,
+                        def.args.len()
+                    ))?;
                 }
             }
             Ok(())
         }
         ServersCommand::Remove { name } => {
             if state::remove_downstream_server(state_dir, &name)? {
-                println!("removed '{name}'");
+                println_stdout(&format!("removed '{name}'"))?;
                 Ok(())
             } else {
                 let servers = state::load_downstream_servers(state_dir)?;
@@ -691,10 +713,10 @@ fn cmd_servers(state_dir: &Path, args: &[String]) -> Result<(), String> {
             // does not load the existing file (a corrupt one must not
             // brick its own recovery command).
             state::reset_downstream_servers(state_dir)?;
-            println!(
+            println_stdout(&format!(
                 "reset servers in {} to {{}}",
                 state_dir.join("servers.json").display()
-            );
+            ))?;
             Ok(())
         }
     }
@@ -807,7 +829,7 @@ fn parse_search_args(args: &[String]) -> Result<String, String> {
 
 async fn cmd_search(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
     if has_help(args) {
-        println!("{SEARCH_USAGE}");
+        println_stdout(SEARCH_USAGE)?;
         return Ok(());
     }
     let query = parse_search_args(args)?;
@@ -830,7 +852,7 @@ enum ExecuteSource {
 
 async fn cmd_execute(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
     if has_help(args) {
-        println!("{EXECUTE_USAGE}");
+        println_stdout(EXECUTE_USAGE)?;
         return Ok(());
     }
     let (source, language) = parse_execute_args(args)?;
@@ -962,16 +984,11 @@ fn parse_execute_args(args: &[String]) -> Result<(ExecuteSource, String), String
             usage_hint("execute")
         ));
     }
-    // CLI `--lang` validation (case-insensitive; value already
-    // lowercased): only `js` / `javascript` are supported. Anything
-    // else is a usage error (exit 1), not a guest ScriptResult
-    // envelope — matching SKILL_TEXT's exit-code contract.
-    if language != "js" && language != "javascript" {
-        return Err(format!(
-            "execute: unsupported language '{language}' (supports only \"js\" / \"javascript\"){}",
-            usage_hint("execute")
-        ));
-    }
+    // No eager `--lang` rejection here: ANY language name flows
+    // into the execute slot (matching `codemode mcp`), so language
+    // plugins can handle custom languages. The base `run_script`
+    // still rejects unknown languages inside the ScriptResult
+    // envelope (`ok: false`) when no execute plugin intercepts them.
     let source = if let Some(path) = file_path {
         ExecuteSource::File(path)
     } else {
@@ -984,11 +1001,45 @@ fn parse_execute_args(args: &[String]) -> Result<(ExecuteSource, String), String
     Ok((source, language))
 }
 
+/// Outcome of one CLI stdout write (`Written` vs a closed pipe).
+#[derive(Debug, PartialEq, Eq)]
+enum StdoutWrite {
+    Written,
+    BrokenPipe,
+}
+
+/// Write `text` to `out` and flush, mapping a broken pipe to
+/// [`StdoutWrite::BrokenPipe`] instead of an error (and never a
+/// panic, unlike the println macro): piping CLI output to `head -c 100` or
+/// `jq` closes the read end mid-stream, and that is a clean exit,
+/// not a failure.
+fn write_stdout_to<W: std::io::Write>(out: &mut W, text: &str) -> Result<StdoutWrite, String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(StdoutWrite::Written),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(StdoutWrite::BrokenPipe),
+        Err(error) => Err(format!("failed to write to stdout: {error}")),
+    }
+}
+
+/// Write `text` (exactly, no newline added) to CLI stdout through
+/// [`write_stdout_to`], exiting `0` cleanly on a broken pipe.
+fn print_stdout(text: &str) -> Result<(), String> {
+    let mut out = std::io::stdout().lock();
+    match write_stdout_to(&mut out, text)? {
+        StdoutWrite::Written => Ok(()),
+        StdoutWrite::BrokenPipe => std::process::exit(0),
+    }
+}
+
+/// [`print_stdout`] with a trailing newline (the println shape).
+fn println_stdout(text: &str) -> Result<(), String> {
+    print_stdout(&format!("{text}\n"))
+}
+
 fn print_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string(value)
         .map_err(|error| format!("failed to render result: {error}"))?;
-    println!("{text}");
-    Ok(())
+    println_stdout(&text)
 }
 
 /// Extract a command-local `--index <path>` / `--index=<path>` flag;
@@ -1188,6 +1239,12 @@ fn parse_plugin_list_args(args: &[String]) -> Result<(bool, Option<PathBuf>), St
             ));
         }
     }
+    if index_path.is_some() && !available {
+        return Err(format!(
+            "plugin list: --index requires --available{}",
+            usage_hint("plugin")
+        ));
+    }
     Ok((available, index_path))
 }
 
@@ -1219,15 +1276,24 @@ async fn cmd_plugin(
     let command = parse_plugin_args(args)?;
     match command {
         PluginCommand::Help => {
-            println!("{PLUGIN_USAGE}");
+            println_stdout(PLUGIN_USAGE)?;
             Ok(())
         }
         PluginCommand::SubcommandHelp { subcommand } => {
-            println!("{}", plugin_subcommand_usage(&subcommand));
+            println_stdout(plugin_subcommand_usage(&subcommand))?;
             Ok(())
         }
         PluginCommand::Reset => cmd_plugin_reset(state_dir),
         PluginCommand::List { available, index } => {
+            // `--index` is extracted as a global flag anywhere in
+            // argv, so it may arrive via `global_index` rather than
+            // the list parser; either way it requires `--available`.
+            if !available && (index.is_some() || global_index.is_some()) {
+                return Err(format!(
+                    "plugin list: --index requires --available{}",
+                    usage_hint("plugin")
+                ));
+            }
             let index = index.or_else(|| global_index.map(Path::to_path_buf));
             cmd_plugin_list(state_dir, demo, available, index).await
         }
@@ -1254,12 +1320,10 @@ async fn cmd_plugin_list(
 ) -> Result<(), String> {
     if available {
         let entries = dist::load_index(index_path.as_deref())?;
-        print!("{}", dist::format_index(&entries));
-        Ok(())
+        print_stdout(&dist::format_index(&entries))
     } else {
         let runtime = build(state_dir, demo).await?;
-        print_stack(&runtime);
-        Ok(())
+        print_stack(&runtime)
     }
 }
 
@@ -1269,11 +1333,10 @@ fn cmd_plugin_reset(state_dir: &Path) -> Result<(), String> {
     // Deliberately does not build a runtime (a corrupt stack must
     // not brick its own recovery command).
     state::reset_stack(state_dir)?;
-    println!(
+    println_stdout(&format!(
         "reset plugin stack in {} to {{\"active\":[]}}",
         state_dir.join("stack.json").display()
-    );
-    Ok(())
+    ))
 }
 
 fn cmd_plugin_new(
@@ -1291,18 +1354,24 @@ fn cmd_plugin_new(
                 format!("{error}{}", usage_hint("plugin"))
             }
         })?;
-    println!("created plugin '{name}' in {}", dir.display());
-    println!("  manifest: {}", dir.join("manifest.json").display());
-    println!("  module:   {}", dir.join(format!("{slot}.js")).display());
-    println!(
+    println_stdout(&format!("created plugin '{name}' in {}", dir.display()))?;
+    println_stdout(&format!(
+        "  manifest: {}",
+        dir.join("manifest.json").display()
+    ))?;
+    println_stdout(&format!(
+        "  module:   {}",
+        dir.join(format!("{slot}.js")).display()
+    ))?;
+    println_stdout(&format!(
         "  test:     {}",
         dir.join("test").join("check.js").display()
-    );
+    ))?;
     let state_flag = state_dir_flag_arg(state_dir);
-    println!(
+    println_stdout(&format!(
         "next: codemode{state_flag} plugin check {dir} && codemode{state_flag} plugin install {dir}",
         dir = dir.display()
-    );
+    ))?;
     Ok(())
 }
 
@@ -1402,7 +1471,8 @@ async fn cmd_plugin_install(
     let name = plugin.name().clone();
     if runtime.stack().contains(&name) {
         return Err(format!(
-            "plugin '{name}' is already active; remove it first with 'codemode plugin remove {name}'"
+            "plugin '{name}' is already active; remove it first with 'codemode{} plugin remove {name}'",
+            state_dir_flag_arg(state_dir)
         ));
     }
     let (mode, slot) = if let Some(slot) = &plugin.manifest.replaces {
@@ -1424,7 +1494,9 @@ async fn cmd_plugin_install(
     // `history.jsonl` on a fresh state dir). Read-only commands
     // never do this (see `state::build_runtime_with_registry`).
     state::ensure_layout(state_dir)?;
-    println!("plugin '{name}' ({mode} {slot}): requested capabilities: {badge}");
+    println_stdout(&format!(
+        "plugin '{name}' ({mode} {slot}): requested capabilities: {badge}"
+    ))?;
     let report = runtime.submit(plugin.clone()).await;
     let checks = serde_json::to_value(&report.checks).unwrap_or(Value::Null);
     let checks_text = state::format_checks(&report);
@@ -1457,15 +1529,15 @@ async fn cmd_plugin_install(
             "activating plugin '{name}' failed: {error}:\n{checks_text}"
         ));
     }
-    println!("plugin '{name}' admitted");
-    print!("{checks_text}");
+    println_stdout(&format!("plugin '{name}' admitted"))?;
+    print_stdout(&checks_text)?;
     state::persist_overlay(state_dir, &plugin)?;
     state::write_stack(state_dir, &runtime.stack())?;
     state::append_history(
         state_dir,
         json!({"event": "install", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "activated", "source": source, "capabilities": requested, "checks": checks}),
     );
-    println!("plugin '{name}' installed and activated");
+    println_stdout(&format!("plugin '{name}' installed and activated"))?;
     Ok(())
 }
 
@@ -1493,7 +1565,9 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
         .map(|grant| grant.effect.as_str().to_string())
         .collect();
     let badge = dist::capabilities_badge(&requested);
-    println!("plugin '{name}' ({mode} {slot}): requested capabilities: {badge}");
+    println_stdout(&format!(
+        "plugin '{name}' ({mode} {slot}): requested capabilities: {badge}"
+    ))?;
     // Dry run: submit for admission, then activate on this
     // per-process throwaway runtime (never persisted, never written
     // to disk), so syntax/load failures with `tests: []` fail
@@ -1525,9 +1599,9 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
     }
     // Success parity with `plugin install`: `admitted` before the
     // four check lines, all on stdout.
-    println!("plugin '{name}' admitted");
-    print!("{checks_text}");
-    println!("plugin '{name}' passed check (not installed)");
+    println_stdout(&format!("plugin '{name}' admitted"))?;
+    print_stdout(&checks_text)?;
+    println_stdout(&format!("plugin '{name}' passed check (not installed)"))?;
     Ok(())
 }
 
@@ -1560,7 +1634,7 @@ async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Resu
                 state_dir,
                 json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
             );
-            println!("removed '{name}'");
+            println_stdout(&format!("removed '{name}'"))?;
             Ok(())
         }
         Err(build_error) => {
@@ -1597,7 +1671,7 @@ async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Resu
                  removed '{name}' from {} directly",
                 state_dir.join("stack.json").display()
             );
-            println!("removed '{name}'");
+            println_stdout(&format!("removed '{name}'"))?;
             Ok(())
         }
     }
@@ -1605,7 +1679,7 @@ async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Resu
 
 async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
     if has_help(args) {
-        println!("{INSPECT_USAGE}");
+        println_stdout(INSPECT_USAGE)?;
         return Ok(());
     }
     let (pretty, slot) = parse_inspect_args(args)?;
@@ -1631,7 +1705,7 @@ async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<()
                     serde_json::to_string(&value)
                 }
                 .map_err(|error| format!("inspect failed: {error}"))?;
-                println!("{rendered}");
+                println_stdout(&rendered)?;
                 return Ok(());
             }
             None => {
@@ -1655,8 +1729,7 @@ async fn cmd_inspect(state_dir: &Path, demo: bool, args: &[String]) -> Result<()
             .inspect_json()
             .map_err(|error| format!("inspect failed: {error}"))?
     };
-    println!("{text}");
-    Ok(())
+    println_stdout(&text)
 }
 
 /// `inspect` arguments: optional `--pretty` (indented JSON) and
@@ -1705,14 +1778,15 @@ fn parse_inspect_args(args: &[String]) -> Result<(bool, Option<String>), String>
     Ok((pretty, slot))
 }
 
-fn print_stack(runtime: &Runtime) {
+fn print_stack(runtime: &Runtime) -> Result<(), String> {
     let stack = runtime.stack();
     if stack.is_empty() {
-        println!("(base only)");
+        println_stdout("(base only)")
     } else {
         for name in stack {
-            println!("{name}");
+            println_stdout(name.as_str())?;
         }
+        Ok(())
     }
 }
 
@@ -1741,7 +1815,7 @@ fn parse_import_args(args: &[String]) -> Result<PathBuf, String> {
 
 async fn cmd_import(state_dir: &Path, args: &[String]) -> Result<(), String> {
     if has_help(args) {
-        println!("{IMPORT_USAGE}");
+        println_stdout(IMPORT_USAGE)?;
         return Ok(());
     }
     let path_buf = parse_import_args(args)?;
@@ -1762,25 +1836,25 @@ async fn cmd_import(state_dir: &Path, args: &[String]) -> Result<(), String> {
         " (see stderr for skips)"
     };
     if imported.servers.is_empty() {
-        println!(
+        println_stdout(&format!(
             "imported 0 downstream server(s) into {}{skip_suffix}",
             servers_path.display()
-        );
+        ))?;
     } else {
         let names: Vec<&str> = imported.servers.keys().map(String::as_str).collect();
-        println!(
+        println_stdout(&format!(
             "imported {} downstream server(s) into {}: {}{skip_suffix}",
             imported.servers.len(),
             servers_path.display(),
             names.join(", ")
-        );
+        ))?;
     }
     Ok(())
 }
 
 async fn cmd_mcp(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), String> {
     if has_help(args) {
-        println!("{MCP_USAGE}");
+        println_stdout(MCP_USAGE)?;
         return Ok(());
     }
     if let Some(arg) = args.first() {
@@ -1895,22 +1969,26 @@ mod tests {
         assert!(parse_execute_args(&strings(&["return 1;", "extra;"])).is_err());
         assert!(parse_execute_args(&strings(&["--bogus"])).is_err());
         assert!(parse_execute_args(&strings(&["-x"])).is_err());
-        // Unsupported `--lang` values are a usage error (exit 1 at the
-        // CLI), never a guest envelope: only js/javascript survive,
-        // in any case, in both `--lang <v>` and `--lang=<v>` forms.
-        for args in [
-            strings(&["return 1;", "--lang", "python"]),
-            strings(&["--lang=python", "return 1;"]),
-            strings(&["return 1;", "--lang", "Python"]),
-            strings(&["return 1;", "--lang", "ts"]),
+        // Any `--lang` value now flows through to the execute slot
+        // (no eager CLI rejection, matching `codemode mcp`): custom
+        // languages reach execute plugins, and the base run_script
+        // rejects unknown ones in the envelope. Values are
+        // lowercased, in both `--lang <v>` and `--lang=<v>` forms.
+        for (args, expected) in [
+            (strings(&["return 1;", "--lang", "python"]), "python"),
+            (strings(&["--lang=python", "return 1;"]), "python"),
+            (strings(&["return 1;", "--lang", "Python"]), "python"),
+            (strings(&["return 1;", "--lang", "ts"]), "ts"),
+            (strings(&["return 1;", "--lang", "Rust"]), "rust"),
         ] {
-            let error = parse_execute_args(&args).unwrap_err();
-            assert!(error.contains("unsupported language"), "{args:?}: {error}");
-            assert!(
-                error.contains("Run 'codemode execute --help' for usage."),
-                "{error}"
+            assert_eq!(
+                parse_execute_args(&args).unwrap(),
+                (
+                    ExecuteSource::Code("return 1;".to_string()),
+                    expected.to_string()
+                ),
+                "{args:?}"
             );
-            assert!(!error.contains("Commands:"), "concise error: {error}");
         }
         // Conflicting code + --file (including `-` + --file) is rejected.
         for args in [
@@ -2120,8 +2198,27 @@ mod tests {
         assert!(USAGE.contains("-f <path>"), "USAGE missing -f");
         assert!(USAGE.contains("return <value>;"), "USAGE missing return");
         assert!(
-            USAGE.contains("expression-only scripts return `null`"),
-            "USAGE missing return semantics"
+            USAGE.contains("REPL-style") && USAGE.contains("`return` is optional"),
+            "USAGE missing REPL return semantics"
+        );
+        assert!(
+            USAGE.contains("last expression returns automatically"),
+            "USAGE missing last-expression return"
+        );
+        assert!(
+            USAGE.contains("`undefined` -> `null`"),
+            "USAGE missing undefined -> null"
+        );
+        assert!(
+            USAGE.contains("await search(query)") && USAGE.contains("await tools.search(query)"),
+            "USAGE missing in-script search"
+        );
+        assert!(
+            EXECUTE_USAGE.contains("last expression returns automatically")
+                && EXECUTE_USAGE.contains("await tools.search(query)")
+                && EXECUTE_USAGE.contains("passed through the execute")
+                && EXECUTE_USAGE.contains("prev({ code, language: \"js\" })"),
+            "EXECUTE_USAGE missing REPL/search/lang passthrough:\n{EXECUTE_USAGE}"
         );
         for limits in ["2s", "32 MiB", "100 tool calls"] {
             assert!(USAGE.contains(limits), "USAGE missing limits {limits}");
@@ -2150,8 +2247,15 @@ mod tests {
         assert!(SKILL_TEXT.contains("--file <path>"));
         assert!(SKILL_TEXT.contains("-f <path>"));
         assert!(SKILL_TEXT.contains("return <value>;"));
-        assert!(SKILL_TEXT.contains("expression-only scripts"));
-        assert!(SKILL_TEXT.contains("return `null`"));
+        assert!(SKILL_TEXT.contains("REPL-style"));
+        assert!(SKILL_TEXT.contains("`return` is optional"));
+        assert!(SKILL_TEXT.contains("last expression returns automatically"));
+        assert!(SKILL_TEXT.contains("`undefined` -> `null`"));
+        assert!(SKILL_TEXT.contains("await search(query)"));
+        assert!(SKILL_TEXT.contains("await tools.search(query)"));
+        assert!(SKILL_TEXT.contains("passes through the execute slot"));
+        assert!(SKILL_TEXT.contains("prev({ code, language: \"js\" })"));
+        assert!(SKILL_TEXT.contains("mcp[\"my-server\"][\"list-issues\"]"));
         for limits in ["2s wall time", "32 MiB", "100 tool calls"] {
             assert!(SKILL_TEXT.contains(limits), "SKILL_TEXT missing {limits}");
         }
@@ -2635,7 +2739,7 @@ mod tests {
             "effects.catalog({ query })` returns a **bare `ToolDescriptor[]` array",
             "`prev(input)` returns `{ tools: ToolDescriptor[] }`",
             "effects.call({ tool, args })` returns the raw tool result",
-            "effects.run_script({ code, language })` (also accepts `lang`) returns `{ ok, value, logs, error, stats }`",
+            "effects.run_script({ code, language })` (also accepts `lang`, plus optional `timeout_ms` / `max_calls` guest-budget attenuation clamped to the 2000 ms / 100-call host ceilings) returns `{ ok, value, logs, error, stats }`",
             "`grants.grants`** (`[{ \"effect\": \"...\", \"constraint\": null }]`) is the authoritative capability list checked against `parent_slot`",
             "`grants.capabilities` is informational",
         ] {
@@ -2665,5 +2769,72 @@ mod tests {
             !SKILL_TEXT.contains(r#""<copy slots."#),
             "no placeholder-as-schema-key example may remain"
         );
+    }
+
+    #[test]
+    fn plugin_list_index_requires_available() {
+        // Direct list-arg parsing: `--index` without `--available`
+        // is a clear usage error (both spellings, either order).
+        for args in [
+            strings(&["--index", "/tmp/i.json"]),
+            strings(&["--index=/tmp/i.json"]),
+        ] {
+            let error = parse_plugin_list_args(&args).unwrap_err();
+            assert!(
+                error.contains("plugin list: --index requires --available"),
+                "{args:?}: {error}"
+            );
+            assert!(
+                error.contains("Run 'codemode plugin --help' for usage."),
+                "{error}"
+            );
+            assert!(!error.contains("Subcommands:"), "concise error: {error}");
+        }
+        // Through the full plugin parser too (`--available` first
+        // would be required; here the global-flag path in
+        // `cmd_plugin` applies the same rule to a global `--index`).
+        let error = parse_plugin_args(&strings(&["list", "--index", "/tmp/i.json"])).unwrap_err();
+        assert!(
+            error.contains("plugin list: --index requires --available"),
+            "{error}"
+        );
+        // With `--available` the index is accepted (any order).
+        assert_eq!(
+            parse_plugin_list_args(&strings(&["--index", "/tmp/i.json", "--available"])).unwrap(),
+            (true, Some(PathBuf::from("/tmp/i.json")))
+        );
+        assert_eq!(
+            parse_plugin_list_args(&strings(&["--available", "--index=/tmp/i.json"])).unwrap(),
+            (true, Some(PathBuf::from("/tmp/i.json")))
+        );
+        assert_eq!(parse_plugin_list_args(&[]).unwrap(), (false, None));
+    }
+
+    /// Test double: a writer whose pipe is already closed.
+    struct BrokenPipeWriter;
+    impl std::io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stdout_writer_treats_broken_pipe_as_clean_exit() {
+        // A closed pipe (piped to `head -c 100` / `jq`) is reported
+        // as BrokenPipe, never as an error and never a panic.
+        assert_eq!(
+            write_stdout_to(&mut BrokenPipeWriter, "hello\n").unwrap(),
+            StdoutWrite::BrokenPipe
+        );
+        // A healthy writer receives the bytes verbatim and flushes.
+        let mut sink: Vec<u8> = Vec::new();
+        assert_eq!(
+            write_stdout_to(&mut sink, "hello\n").unwrap(),
+            StdoutWrite::Written
+        );
+        assert_eq!(sink, b"hello\n");
     }
 }

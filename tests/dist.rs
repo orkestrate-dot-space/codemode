@@ -1570,3 +1570,112 @@ fn plugin_subcommand_help_is_concise_and_specific() {
         reset.stdout
     );
 }
+
+// -- Micro-polish regressions: `--index` requires `--available` on
+//    `plugin list`, and the already-active install hint carries the
+//    custom `--state-dir` -------------------------------------------
+
+#[test]
+fn plugin_list_index_without_available_is_a_usage_error() {
+    let scratch = TempDir::new("plugin-list-index");
+    let state = scratch.path().join("state");
+    let index_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("index.json");
+    let index_arg = index_path.to_str().unwrap();
+
+    // `--index` after the subcommand, in both spellings.
+    for args in [
+        vec!["plugin", "list", "--index", index_arg],
+        vec!["plugin", "list", &format!("--index={index_arg}")],
+    ] {
+        let out = run_cli(&state, &args);
+        assert!(!out.success, "{args:?} unexpectedly succeeded");
+        let combined = out.combined();
+        assert!(
+            combined.contains("plugin list: --index requires --available"),
+            "{args:?} error:\n{combined}"
+        );
+        assert!(
+            combined.contains("Run 'codemode plugin --help' for usage."),
+            "concise usage hint:\n{combined}"
+        );
+        assert!(
+            !combined.contains("Subcommands:"),
+            "full PLUGIN_USAGE leaked:\n{combined}"
+        );
+    }
+    // A global `--index` before the subcommand is rejected too.
+    let global_out = {
+        let output = Command::new(env!("CARGO_BIN_EXE_codemode"))
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--index")
+            .arg(index_arg)
+            .args(["plugin", "list"])
+            .output()
+            .unwrap();
+        Outcome {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    };
+    assert!(
+        !global_out.success,
+        "global --index plugin list unexpectedly succeeded"
+    );
+    assert!(
+        global_out
+            .combined()
+            .contains("plugin list: --index requires --available"),
+        "global --index error:\n{}",
+        global_out.combined()
+    );
+
+    // With `--available`, the same index is accepted.
+    let listed = run_cli(
+        &state,
+        &["plugin", "list", "--available", "--index", index_arg],
+    );
+    assert!(
+        listed.success,
+        "list --available --index: {}",
+        listed.combined()
+    );
+    assert!(
+        listed.stdout.contains("policy/read-only"),
+        "{}",
+        listed.stdout
+    );
+    // And a plain `plugin list` (no index) is untouched.
+    assert_eq!(plugin_list_text(&state), "(base only)");
+}
+
+#[test]
+fn plugin_install_already_active_hint_includes_state_dir() {
+    let scratch = TempDir::new("install-active-hint");
+    let state = scratch.path().join("state");
+
+    let installed = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(installed.success, "{}", installed.combined());
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+
+    // Re-installing an already-active plugin fails with a
+    // state-dir-aware remove-first hint.
+    let again = run_cli(&state, &["plugin", "install", "policy/read-only"]);
+    assert!(!again.success, "double install succeeded");
+    let expected = format!(
+        "plugin 'policy/read-only' is already active; remove it first with 'codemode --state-dir {} plugin remove policy/read-only'",
+        state.display()
+    );
+    assert!(
+        again.combined().contains(&expected),
+        "already-active hint {expected:?}:\n{}",
+        again.combined()
+    );
+    assert!(
+        !again.combined().to_lowercase().contains("overlay"),
+        "hint leaks internal jargon:\n{}",
+        again.combined()
+    );
+    assert_eq!(plugin_list_text(&state), "policy/read-only");
+}
