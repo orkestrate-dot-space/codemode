@@ -1,6 +1,6 @@
-//! `codemode`: Codemode v0.3.1 core built on Clay v0.0.2.
+//! `codemode`: Codemode v0.3.3 core built on Clay.
 //!
-//! A single-tool-shaped component: agents discover tools with
+//! A two-tool component: agents discover tools with
 //! `search`, then run a short JavaScript script with `execute`. The
 //! script runs in a throwaway QuickJS isolate with zero ambient
 //! authority; every `tools.call(name, args)` (and every frozen
@@ -18,6 +18,7 @@
 //! in [`dist`].
 
 pub mod base;
+mod contracts;
 pub mod dist;
 pub mod downstream;
 pub mod effects;

@@ -1,6 +1,7 @@
 {
   "name": "lint/no-while-true",
-  "version": "0.1.0",
+  "compatibility": {"product":"codemode","slots":{"execute":"^1.0.0"}},
+  "version": "0.1.1",
   "extends": "execute",
   "required_capabilities": [],
   "input_schema": {
@@ -35,6 +36,7 @@
   "declares_slots": [
     {
       "id": "lint",
+      "contract_version": "1.0.0",
       "parent_slot": null,
       "input_schema": {
         "type": "object",

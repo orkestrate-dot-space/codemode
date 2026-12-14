@@ -123,15 +123,20 @@ pub fn capabilities_badge(capabilities: &[String]) -> String {
 }
 
 /// Render the index listing printed by `codemode plugin list --available`: one line per
-/// plugin with name, slot, mode, capabilities badge, and description.
+/// plugin with name, package version, slot, mode, capabilities badge, and description.
 pub fn format_index(entries: &[IndexEntry]) -> String {
     if entries.is_empty() {
         return "(no plugins in index)\n".to_string();
     }
     let mut out = String::new();
     for entry in entries {
+        let version = if entry.version.is_empty() {
+            String::new()
+        } else {
+            format!(" v{}", entry.version)
+        };
         out.push_str(&format!(
-            "{}  slot: {}  mode: {}  capabilities: {}  {}\n",
+            "{}{version}  slot: {}  mode: {}  capabilities: {}  {}\n",
             entry.name,
             entry.slot,
             entry.mode,
@@ -363,6 +368,63 @@ fn resolve_file_url(source: &str) -> Result<ResolvedPlugin, String> {
     }
 }
 
+// Keep the indexed packages in the same binary as their index. An
+// installed binary must work offline, even after its checkout moves.
+fn bundled(source: &str) -> Result<ResolvedPlugin, String> {
+    macro_rules! files {
+        ($dir:literal, $($name:literal),+) => {
+            &[$(($name, include_str!(concat!("../plugins/", $dir, "/", $name)))),+]
+        };
+    }
+    let files: &[(&str, &str)] = match source {
+        "plugins/discover/ts-compact" => files!(
+            "discover/ts-compact",
+            "manifest.json",
+            "discover.js",
+            "test/check.js"
+        ),
+        "plugins/policy/read-only" => files!(
+            "policy/read-only",
+            "manifest.json",
+            "policy.js",
+            "test/check.js"
+        ),
+        "plugins/policy/retry-idempotent" => files!(
+            "policy/retry-idempotent",
+            "manifest.json",
+            "policy.js",
+            "test/check.js"
+        ),
+        "plugins/shape/truncate-8kb" => files!(
+            "shape/truncate-8kb",
+            "manifest.json",
+            "shape.js",
+            "test/check.js"
+        ),
+        "plugins/lint/no-while-true" => files!(
+            "lint/no-while-true",
+            "manifest.json",
+            "execute.js",
+            "lint.js",
+            "test/check.js"
+        ),
+        _ => return Err(format!("missing bundled plugin '{source}'")),
+    };
+    let dir = unique_temp_dir("starter");
+    fs::create_dir(&dir).map_err(|e| format!("cannot unpack {source}: {e}"))?;
+    let resolved = ResolvedPlugin {
+        temp_root: Some(dir.clone()),
+        dir,
+    };
+    for (name, content) in files {
+        let path = resolved.dir.join(name);
+        fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| fs::write(path, content))
+            .map_err(|e| format!("cannot unpack {source}: {e}"))?;
+    }
+    Ok(resolved)
+}
+
 fn resolve_index_entry(
     entry: &IndexEntry,
     index_path: Option<&Path>,
@@ -387,6 +449,9 @@ fn resolve_index_entry(
             entry.name, source
         ));
     }
+    if index_path.is_none() {
+        return bundled(source);
+    }
     // Relative source: prefer the directory the index file lives in,
     // then the current working directory, then the compile-time repo
     // root (so a repo-built binary finds its starters from anywhere).
@@ -407,15 +472,6 @@ fn resolve_index_entry(
             return Ok(ResolvedPlugin::local(candidate.clone()));
         }
     }
-    if index_path.is_none() {
-        // Embedded index with no local copy: fetch the starter from
-        // this repo at the running codemode version.
-        let github_source = format!(
-            "github:orkestrate-dot-space/codemode/{source}@v{}",
-            env!("CARGO_PKG_VERSION")
-        );
-        return resolve_github_source(&github_source);
-    }
     let tried: Vec<String> = candidates
         .iter()
         .map(|candidate| candidate.display().to_string())
@@ -435,7 +491,7 @@ fn resolve_index_entry(
 /// 2. `github:owner/repo[/subpath][@ref]` (cloned to a temp dir),
 /// 3. a short name looked up in `index_entries`; `index_path` is the
 ///    `--index` file when the index came from disk, `None` for the
-///    embedded index (whose relative sources fall back to GitHub).
+///    embedded index (whose starter packages ship with the binary).
 pub fn resolve_plugin_source(
     source: &str,
     index_entries: &[IndexEntry],
@@ -713,7 +769,14 @@ pub fn scaffold_plugin_with_mode(
     }
     fs::create_dir_all(dir.join("test"))
         .map_err(|error| format!("cannot create plugin directory {}: {error}", dir.display()))?;
+    let base = base::build_base()?;
+    let id = clay_core::ModuleId::new(slot).map_err(|err| err.to_string())?;
+    let version = base
+        .slot(&id)
+        .and_then(|s| s.contract_version.as_ref())
+        .ok_or_else(|| format!("missing contract for {slot}"))?;
     let mut manifest = json!({
+        "compatibility": {"product":"codemode","slots":{(slot):format!("={version}")}},
         "name": name,
         "version": "0.1.0",
         "required_capabilities": required_capabilities,

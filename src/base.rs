@@ -22,11 +22,8 @@
 use clay_core::{Base, CapabilityGrant, EffectName, Module, ModuleId, Slot, Version};
 use serde_json::{json, Value};
 
-/// Budget ceiling of every slot. The generation-wide effect budget
-/// is the minimum over all layers (see `clay-core` runtime loading),
-/// so all four slots carry the same generous ceiling: authority is
-/// bounded by grants, not by an accidentally tiny budget on the
-/// grants-empty `shape` slot.
+/// Each Slot has its own call budget. The host also applies an overall
+/// per-invocation limit. A lower Plugin budget affects its own calls.
 pub const SLOT_BUDGET: usize = 100;
 
 /// `discover` slot source: query the catalog, return descriptors.
@@ -215,7 +212,8 @@ pub fn build_base() -> Result<Base, String> {
         vec![grant("catalog")?],
         SLOT_BUDGET,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_contract_version(Version::new(1, 0, 0));
 
     let execute_slot = Slot::new(
         execute_id(),
@@ -225,7 +223,8 @@ pub fn build_base() -> Result<Base, String> {
         vec![grant("run_script")?],
         SLOT_BUDGET,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_contract_version(Version::new(1, 0, 0));
 
     let policy_slot = Slot::new(
         policy_id(),
@@ -235,7 +234,8 @@ pub fn build_base() -> Result<Base, String> {
         vec![grant("call")?],
         SLOT_BUDGET,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_contract_version(Version::new(1, 0, 0));
 
     let shape_slot = Slot::new(
         shape_id(),
@@ -245,11 +245,12 @@ pub fn build_base() -> Result<Base, String> {
         vec![],
         SLOT_BUDGET,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_contract_version(Version::new(1, 0, 0));
 
     Base::new_named(
         "codemode",
-        Version::new(0, 3, 2),
+        Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?,
         vec![discover_slot, execute_slot, policy_slot, shape_slot],
     )
     .map_err(|error| error.to_string())

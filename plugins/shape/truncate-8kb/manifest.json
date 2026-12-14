@@ -1,6 +1,7 @@
 {
   "name": "shape/truncate-8kb",
-  "version": "0.1.0",
+  "compatibility": {"product":"codemode","slots":{"shape":"^1.0.0"}},
+  "version": "0.1.1",
   "extends": "shape",
   "required_capabilities": [],
   "input_schema": {

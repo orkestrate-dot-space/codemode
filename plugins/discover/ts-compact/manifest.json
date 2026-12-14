@@ -1,6 +1,7 @@
 {
   "name": "discover/ts-compact",
-  "version": "0.1.0",
+  "compatibility": {"product":"codemode","slots":{"discover":"^1.0.0"}},
+  "version": "0.2.0",
   "replaces": "discover",
   "required_capabilities": [
     {"effect": "catalog", "constraint": null}

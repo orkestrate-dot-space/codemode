@@ -8,12 +8,13 @@
 //! (register the built-in demo tools; without it the registry starts
 //! empty so real users see only their imported downstream MCP tools).
 //!
-//! Every command rebuilds the `Runtime` from the fixed base and
+//! Commands that run Plugins rebuild the `Runtime` from the fixed base and
 //! re-admits every persisted active plugin through
 //! `submit()` + `activate()` (zero-trusted restore, I3) — see
 //! `state.rs`. There is no path from disk to running code that
 //! skips admission.
 
+mod compatibility;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,7 @@ use codemode::{base, dist, mcp, state};
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
-codemode — single-tool MCP gateway over Clay
+codemode — MCP gateway with search and execute over Clay
 
 Usage: codemode [--state-dir <path>] [--demo] <command> [args]
 
@@ -55,6 +56,9 @@ Commands:
                           codemode self-references and non-stdio entries are
                           skipped (stderr). Guest scripts then reach them as
                           mcp.<server>.<tool>(args) / tools.call(<server>/<tool>, args).
+  compatibility export    Print host contract JSON
+  compatibility report <target.json> [--json]
+                          Check installed Plugins without running them
   inspect [--pretty] [--slot <id>]
                           Print runtime.inspect_json() (indented with --pretty);
                           with --slot <id>, print only slots.<id>
@@ -298,6 +302,7 @@ Usage: codemode [--state-dir <path>] [--demo] mcp
 
   mcp                     Run the stdio JSON-RPC MCP server (search/execute
                           tools). Takes no arguments; exits on EOF.
+  Plugin installs, removals and resets in this state directory apply on the next tool call.
   Reads newline-delimited JSON-RPC 2.0 on stdin (initialize, tools/list, tools/call for search/execute); writes responses on stdout; exits 0 on EOF.
 
 Options:
@@ -338,6 +343,7 @@ const SKILL_TEXT: &str = "\
 A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one with `codemode plugin new <dir> --slot <discover|execute|policy|shape> [--name <name>] [--replaces]` (`--name <name>` sets the plugin name, default `<slot>/<dir>`; `--replaces` scaffolds a replaces plugin without `clay:prev`; exact slot schemas and a passing declared test pre-filled), verify it with `codemode plugin check <dir>`, then `codemode plugin install <dir>`:
 - Effect signatures: `effects.catalog({ query })` returns a **bare `ToolDescriptor[]` array** (whereas `prev(input)` returns `{ tools: ToolDescriptor[] }`); `effects.call({ tool, args })` returns the raw tool result; `effects.run_script({ code, language })` (also accepts `lang`, plus optional `timeout_ms` / `max_calls` guest-budget attenuation clamped to the 2000 ms / 100-call host ceilings) returns `{ ok, value, logs, error, stats }`. (The `execute` slot/CLI passes `{ language, code }`.)
 - Distribution: `codemode plugin list --available [--index <path>]` lists starter plugins with slot, mode, and a capabilities badge (`none` / `catalog` / `call`). `codemode plugin list` shows active plugins, one per line. `codemode plugin install <source> [--index <path>]` resolves a local directory, a `github:owner/repo[/subpath][@ref]` source (git-cloned), or a short index name; it prints the requested capabilities + admission checks and activates only if admitted. `codemode plugin check <dir>` runs the same admission checks (submit plus throwaway activation, so `plugin check` == `plugin install` for load failures such as syntax errors with `tests: []`) as a dry run, without persisting or installing. `CODEMODE_GITHUB_BASE` overrides the `github:` clone base: the clone URL is `<base>/<owner>/<repo>.git` (default `https://github.com/<owner>/<repo>.git`).
+- Running MCP: use the CLI with the same state directory. Changes apply on the next tool call. Check stderr for reload failures and verify the active behavior in the session.
 - Lifecycle: `codemode plugin remove <name>` (alias `codemode plugin rm <name>`) deactivates an active plugin; previous definitions return.
 - Auto-discovery: `<dir>/<slot>.js` becomes module `<slot>`; `<dir>/test/check.js` becomes module `\"test/check\"` (relative path, `.js` stripped). Bare helper module IDs: `<dir>/helper.js` is imported as `import ... from \"helper\"` (relative path with `.js` stripped, not `./helper.js`).
 - Module entry: `export default async function main(input, effects) { ... }`
@@ -346,6 +352,8 @@ A plugin directory contains `manifest.json` + ES2020 `.js` files. Scaffold one w
 - `replaces`: `<slot>` swaps a slot; `extends`: `<slot>` wraps via `import prev from \"clay:prev\";` (`await prev(input)`).
 - `prev(input)` chains through sibling/base plugins in the same slot (previous layer under its own grants), whereas `effects.*` calls the host primitive directly, bypassing sibling plugins in that slot.
 - Cross-slot calls: `import fn from \"clay:slot/<id>\";` calls another slot (`clay:slot/<id>`) under that slot's grants (the target slot runs with its own grants).
+- Contracts: use `codemode inspect --slot <id>` for contract_version. New manifests pin this version via compatibility.product and compatibility.slots. Check and install also run the host's own tests on a separate fixture runtime.
+- Integrity: `codemode inspect` includes each active package_digest. Edit source directories, then remove and reinstall. Do not edit stored Plugin files in place.
 - Schemas: `input_schema` and `output_schema` are required at top level and must match `slots.<slot>.input_schema` / `output_schema` from `codemode inspect`.
 - Declared tests (`tests: [\"test/check\"]`): `test/check.js` exports `export default async function test(input, effects)` (return truthy to pass; return `false` or throw to fail).
 - Minimal `manifest.json` example:
@@ -416,6 +424,7 @@ async fn dispatch() -> Result<(), String> {
         }
         "search" => cmd_search(&state_dir, demo, &rest[1..]).await,
         "execute" => cmd_execute(&state_dir, demo, &rest[1..]).await,
+        "compatibility" => compatibility::run(&state_dir, &rest[1..]),
         "inspect" => cmd_inspect(&state_dir, demo, &rest[1..]).await,
         "import" => cmd_import(&state_dir, &rest[1..]).await,
         "mcp" => cmd_mcp(&state_dir, demo, &rest[1..]).await,
@@ -434,6 +443,7 @@ fn usage_for_help_topic(topic: &str) -> Option<&'static str> {
     match topic {
         "search" => Some(SEARCH_USAGE),
         "execute" => Some(EXECUTE_USAGE),
+        "compatibility" => Some(compatibility::USAGE),
         "inspect" => Some(INSPECT_USAGE),
         "import" => Some(IMPORT_USAGE),
         "mcp" => Some(MCP_USAGE),
@@ -519,12 +529,15 @@ fn is_default_state_dir(state_dir: &Path) -> bool {
 /// users see only their imported downstream tools), or the built-in
 /// demo tools with `--demo`.
 async fn build(state_dir: &Path, demo: bool) -> Result<std::sync::Arc<Runtime>, String> {
-    let registry = if demo {
+    state::build_runtime_with_registry(state_dir, registry(demo)).await
+}
+
+fn registry(demo: bool) -> ToolRegistry {
+    if demo {
         ToolRegistry::with_builtins()
     } else {
         ToolRegistry::new()
-    };
-    state::build_runtime_with_registry(state_dir, registry).await
+    }
 }
 
 fn is_help_token(arg: &str) -> bool {
@@ -1468,6 +1481,7 @@ async fn cmd_plugin_install(
     let resolved = dist::resolve_plugin_source(source, &entries, index_path.as_deref())?;
     let runtime = build(state_dir, demo).await?;
     let plugin = state::load_plugin_dir(resolved.dir())?;
+    let digest = plugin.package_digest();
     let name = plugin.name().clone();
     if runtime.stack().contains(&name) {
         return Err(format!(
@@ -1530,9 +1544,11 @@ async fn cmd_plugin_install(
         ));
     }
     println_stdout(&format!("plugin '{name}' admitted"))?;
+    println_stdout(&format!("package digest: {digest}"))?;
+    println_stdout("host contracts: pass")?;
     print_stdout(&checks_text)?;
     state::persist_overlay(state_dir, &plugin)?;
-    state::write_stack(state_dir, &runtime.stack())?;
+    state::persist_stack(state_dir, &runtime)?;
     state::append_history(
         state_dir,
         json!({"event": "install", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "activated", "source": source, "capabilities": requested, "checks": checks}),
@@ -1544,6 +1560,7 @@ async fn cmd_plugin_install(
 async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<(), String> {
     let runtime = build(state_dir, demo).await?;
     let plugin = state::load_plugin_dir(dir)?;
+    let digest = plugin.package_digest();
     let name = plugin.name().clone();
     if runtime.stack().contains(&name) {
         return Err(format!(
@@ -1600,6 +1617,8 @@ async fn cmd_plugin_check(state_dir: &Path, demo: bool, dir: &Path) -> Result<()
     // Success parity with `plugin install`: `admitted` before the
     // four check lines, all on stdout.
     println_stdout(&format!("plugin '{name}' admitted"))?;
+    println_stdout(&format!("package digest: {digest}"))?;
+    println_stdout("host contracts: pass")?;
     print_stdout(&checks_text)?;
     println_stdout(&format!("plugin '{name}' passed check (not installed)"))?;
     Ok(())
@@ -1629,7 +1648,7 @@ async fn cmd_plugin_remove(state_dir: &Path, demo: bool, name_arg: &str) -> Resu
                     }
                     other => format!("removing plugin '{name}' failed: {other}"),
                 })?;
-            state::write_stack(state_dir, &runtime.stack())?;
+            state::persist_stack(state_dir, &runtime)?;
             state::append_history(
                 state_dir,
                 json!({"event": "remove", "plugin": name.as_str(), "overlay": name.as_str(), "outcome": "removed"}),
@@ -1866,8 +1885,7 @@ async fn cmd_mcp(state_dir: &Path, demo: bool, args: &[String]) -> Result<(), St
             usage_hint("mcp")
         ));
     }
-    let runtime = build(state_dir, demo).await?;
-    mcp::serve_stdio(runtime).await
+    mcp::serve_live(state_dir, registry(demo)).await
 }
 
 #[cfg(test)]

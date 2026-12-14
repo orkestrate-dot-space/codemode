@@ -31,7 +31,7 @@ const SECRET: &str = "super-secret-sentinel-value";
 const DUMMY_SCRIPT: &str = r##"
 while IFS= read -r line; do
   rest=${line#*'"id":'}
-  id=${rest%%[^0-9]*}
+  id=${rest%%[!0-9]*}
   case "$line" in
     *'"method":"initialize"'*)
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"dummy\",\"version\":\"0\"}}}"

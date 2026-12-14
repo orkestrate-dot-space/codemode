@@ -432,11 +432,11 @@ fn required_string(args: &Value, field: &str, tool: &str) -> Result<String, Stri
 /// which only exists after `Runtime::new` consumes that table — so
 /// the handler captures this slot and the host fills it with
 /// `Arc<Runtime>` right after construction (before any invoke).
-/// `Weak`-style late binding without a cycle: the slot holds the
-/// runtime, the runtime's table holds a clone of the slot.
+/// The table holds a clone of this slot. Keep only a weak reference
+/// back to its owner so a retired runtime and its VM pool can drop.
 #[derive(Clone, Default)]
 pub struct RuntimeSlot {
-    cell: Arc<Mutex<Option<Arc<Runtime>>>>,
+    cell: Arc<Mutex<std::sync::Weak<Runtime>>>,
 }
 
 impl RuntimeSlot {
@@ -445,11 +445,14 @@ impl RuntimeSlot {
     }
 
     pub fn set(&self, runtime: Arc<Runtime>) {
-        *self.cell.lock().unwrap_or_else(|p| p.into_inner()) = Some(runtime);
+        *self.cell.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&runtime);
     }
 
     pub fn get(&self) -> Option<Arc<Runtime>> {
-        self.cell.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
     }
 }
 

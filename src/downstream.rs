@@ -208,7 +208,8 @@ fn entry_command(entry: &Value) -> Option<(String, Vec<String>)> {
 }
 
 /// Parse a standard MCP client config: `mcpServers` (Claude Code /
-/// Cursor) and/or `mcp` (OpenCode) top-level objects. Entries named
+/// Cursor) and/or `mcp` (OpenCode) top-level objects, including
+/// OpenCode V2's nested `mcp.servers` container. Entries named
 /// `codemode`, or whose command invokes the `codemode` binary, are
 /// skipped (self-wrap guard); non-stdio
 /// entries (`url`, or `type` http/sse/remote, or no command) are
@@ -226,6 +227,17 @@ pub fn parse_import_config(text: &str) -> Result<ImportedServers, String> {
         if let Some(map) = root.get(key).and_then(Value::as_object) {
             containers.push(map);
         }
+    }
+    // OpenCode V2 nests servers under `mcp.servers`; treat that map
+    // as an additional container (after the flat `mcp` entries, so a
+    // nested entry wins on a name collision).
+    if let Some(nested) = root
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(Value::as_object)
+    {
+        containers.push(nested);
     }
     if containers.is_empty() {
         // Tolerate a bare `{ "<server>": {command, ...} }` map.
@@ -249,6 +261,19 @@ pub fn parse_import_config(text: &str) -> Result<ImportedServers, String> {
                 imported.notices.push(format!(
                     "skipping codemode server '{name}' (self-reference)"
                 ));
+                continue;
+            }
+            // The OpenCode V2 `mcp.servers` container itself is not a
+            // server; its entries are picked up via the nested
+            // container added above, so skip it silently here.
+            let is_nested_container = name == "servers"
+                && entry.get("command").is_none()
+                && entry.get("url").is_none()
+                && entry.get("type").is_none()
+                && entry
+                    .as_object()
+                    .is_some_and(|map| map.values().all(Value::is_object));
+            if is_nested_container {
                 continue;
             }
             let command = entry_command(entry);
@@ -733,22 +758,22 @@ mod tests {
 
     #[test]
     fn reporting_missing_env_expansion_reports_unset_vars() {
-        std::env::set_var("CODEMODE_TEST_EXPAND_A", "alpha");
-        std::env::remove_var("CODEMODE_TEST_EXPAND_MISSING_XYZ");
+        std::env::set_var("CODEMODE_TEST_REPORT_A", "alpha");
+        std::env::remove_var("CODEMODE_TEST_REPORT_MISSING_XYZ");
         let mut missing: Vec<String> = Vec::new();
         let expanded = expand_placeholders_reporting_missing(
-            "${CODEMODE_TEST_EXPAND_A}-${CODEMODE_TEST_EXPAND_MISSING_XYZ}-{env:CODEMODE_TEST_EXPAND_MISSING_XYZ}",
+            "${CODEMODE_TEST_REPORT_A}-${CODEMODE_TEST_REPORT_MISSING_XYZ}-{env:CODEMODE_TEST_REPORT_MISSING_XYZ}",
             &mut |var| missing.push(var.to_string()),
         );
         assert_eq!(expanded, "alpha--");
         assert_eq!(
             missing,
             [
-                "CODEMODE_TEST_EXPAND_MISSING_XYZ".to_string(),
-                "CODEMODE_TEST_EXPAND_MISSING_XYZ".to_string()
+                "CODEMODE_TEST_REPORT_MISSING_XYZ".to_string(),
+                "CODEMODE_TEST_REPORT_MISSING_XYZ".to_string()
             ]
         );
-        std::env::remove_var("CODEMODE_TEST_EXPAND_A");
+        std::env::remove_var("CODEMODE_TEST_REPORT_A");
     }
 
     #[test]
@@ -763,12 +788,23 @@ mod tests {
           },
           "mcp": {
             "second": {"type": "local", "command": ["sh", "-c", "true"], "environment": {"A": "1"}},
-            "selfwrap2": {"type": "local", "command": ["npx", "codemode"]}
+            "selfwrap2": {"type": "local", "command": ["npx", "codemode"]},
+            "servers": {
+              "third": {"type": "local", "command": ["sh", "-c", "true"], "environment": {"B": "2"}},
+              "remote3": {"type": "remote", "url": "https://example.com/mcp"}
+            }
           }
         }"##;
         let imported = parse_import_config(text).expect("import config parses");
         assert!(imported.servers.contains_key("dummy"));
         assert!(imported.servers.contains_key("second"));
+        assert!(imported.servers.contains_key("third"));
+        assert_eq!(imported.servers["third"].env["B"], "2");
+        assert!(!imported.servers.contains_key("remote3"));
+        assert!(!imported
+            .notices
+            .iter()
+            .any(|n| n.contains("skipping non-stdio server 'servers'")));
         assert!(!imported.servers.contains_key("codemode"));
         assert!(!imported.servers.contains_key("selfwrap"));
         assert!(!imported.servers.contains_key("selfwrap2"));

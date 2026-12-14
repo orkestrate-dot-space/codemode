@@ -684,3 +684,373 @@ async fn rejected_submissions_appear_in_inspect_admissions() {
     }
     assert!(snapshot.active_overlays.is_empty(), "nothing activated");
 }
+
+#[test]
+fn running_mcp_reloads_complete_stacks_and_preserves_tool_state() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let dir = TempDir::new("live");
+    let state = dir.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codemode"))
+        .arg("--state-dir")
+        .arg(state)
+        .args(["--demo", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut id = 0;
+    let mut rpc = |method: &str, params: Value| {
+        id += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id, "{response}");
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    };
+    assert_eq!(
+        rpc("initialize", json!({}))["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    let save = json!({"name":"search", "arguments":{"query":"save"}});
+    let put = json!({"name":"execute", "arguments":{"code":"return await tools.call('kv_put', {key:'state', value:42})"}});
+    let get = json!({"name":"execute", "arguments":{"code":"return await tools.call('kv_get', {key:'state'})"}});
+    assert_eq!(
+        rpc("tools/call", save.clone())["structuredContent"]["tools"],
+        json!([])
+    );
+    assert_eq!(rpc("tools/call", put.clone())["isError"], false);
+    for name in ["discover/ts-compact", "policy/read-only"] {
+        let result = run_cli(state, &["plugin", "install", name]);
+        assert!(result.success, "{}", result.combined());
+    }
+    install_overlay(state, "examples/discover/aliases", "discover/aliases");
+    let found = rpc("tools/call", save.clone());
+    let first = &found["structuredContent"]["tools"][0];
+    assert_eq!(first["name"], "kv_put");
+    assert!(first["description"]
+        .as_str()
+        .unwrap()
+        .contains("Promise<unknown>"));
+    assert_eq!(rpc("tools/call", put.clone())["isError"], true);
+    assert_eq!(
+        rpc("tools/call", get.clone())["structuredContent"]["value"],
+        42
+    );
+
+    // A candidate that would remove the policy but fails later in the
+    // stack must never publish even a prefix of that candidate.
+    let path = state.join("plugins/discover/aliases.json");
+    let good = fs::read_to_string(&path).unwrap();
+    let mut invalid: Value = serde_json::from_str(&good).unwrap();
+    invalid["manifest"]["tests"] = json!([]);
+    let modules = invalid["modules"].as_array_mut().unwrap();
+    let entry = modules.iter_mut().find(|m| m["id"] == "discover").unwrap();
+    entry["source"] = json!("export default () => ({tools:[{name:'ghost',description:'',read_only:true,input_schema:{}}]})");
+    remove_overlay(state, "policy/read-only");
+    let stack = fs::read(state.join("stack.json")).unwrap();
+    fs::write(&path, invalid.to_string()).unwrap();
+    // Model a legacy names-only restore, so the host test is what rejects it.
+    fs::write(
+        state.join("stack.json"),
+        json!({"active":["discover/ts-compact","discover/aliases"]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(rpc("tools/call", put.clone())["isError"], true);
+    fs::write(&path, &good).unwrap();
+    fs::write(state.join("stack.json"), stack).unwrap();
+    assert_eq!(rpc("tools/call", put)["isError"], false);
+    // An in-place edit is not an approved installation.
+    fs::write(&path, good.replace("kv_put", "kv_get")).unwrap();
+    assert_eq!(
+        rpc("tools/call", save.clone())["structuredContent"]["tools"][0]["name"],
+        "kv_put"
+    );
+    let mismatch = run_cli(state, &["inspect"]);
+    assert!(!mismatch.success && mismatch.stderr.contains("package digest mismatch"));
+    // Explicitly remove the bad package and install a reviewed revision
+    // under the same name, without giving the server an intervening call.
+    remove_overlay(state, "discover/aliases");
+    let updated = state.join("reviewed");
+    let source = shipped("examples/discover/aliases");
+    fs::create_dir_all(updated.join("test")).unwrap();
+    for file in [
+        "discover.js",
+        "manifest.json",
+        "alias-fallback.js",
+        "test/check.js",
+    ] {
+        fs::write(
+            updated.join(file),
+            fs::read_to_string(source.join(file))
+                .unwrap()
+                .replace("kv_put", "kv_get"),
+        )
+        .unwrap();
+    }
+    let install = run_cli(state, &["plugin", "install", updated.to_str().unwrap()]);
+    assert!(install.success, "{}", install.combined());
+    assert_eq!(
+        rpc("tools/call", save.clone())["structuredContent"]["tools"][0]["name"],
+        "kv_get"
+    );
+    remove_overlay(state, "discover/aliases");
+    assert_eq!(
+        rpc("tools/call", save)["structuredContent"]["tools"],
+        json!([])
+    );
+    assert!(run_cli(state, &["plugin", "reset"]).success);
+    let plain = rpc(
+        "tools/call",
+        json!({"name":"search","arguments":{"query":"math_add"}}),
+    );
+    assert!(!plain.to_string().contains("Promise<unknown>"));
+    assert_eq!(rpc("tools/call", get)["structuredContent"]["value"], 42);
+    drop(input);
+    let exit = child.wait_with_output().unwrap();
+    assert!(exit.status.success());
+    let stderr = String::from_utf8_lossy(&exit.stderr);
+    assert!(stderr.contains("keeping last working stack"), "{stderr}");
+    assert!(
+        stderr.contains("host contract 'exact search preserves tool identity'"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("package digest mismatch"), "{stderr}");
+}
+
+#[tokio::test]
+async fn retired_runtime_can_be_reclaimed() {
+    let owner = state::build_in_memory_runtime(effects::ToolRegistry::new())
+        .await
+        .unwrap();
+    let weak = std::sync::Arc::downgrade(&owner);
+    drop(owner);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn bundled_starters_install_offline_outside_the_checkout() {
+    let dir = TempDir::new("bundled");
+    let state = dir.path().join("state");
+    for entry in serde_json::from_str::<Vec<Value>>(include_str!("../index.json")).unwrap() {
+        let name = entry["name"].as_str().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_codemode"))
+            .current_dir(dir.path())
+            .env("CODEMODE_GITHUB_BASE", "file:///missing")
+            .arg("--state-dir")
+            .arg(&state)
+            .args(["plugin", "install", name])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let plugin = state::load_plugin_dir(&shipped(entry["source"].as_str().unwrap())).unwrap();
+        assert_eq!(
+            state::load_persisted_overlay(&state, plugin.name()).unwrap(),
+            plugin
+        );
+    }
+}
+
+#[test]
+fn contracts_enforced_before_persistence_and_on_legacy_restore() {
+    let scratch = TempDir::new("contracts");
+    let state = &scratch.path().join("state");
+    let dir = scratch.path().join("format");
+    let package = dir.to_str().unwrap();
+    let new = run_cli(
+        state,
+        &["plugin", "new", package, "--slot", "shape", "--replaces"],
+    );
+    assert!(new.success, "{}", new.combined());
+    let mut manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["compatibility"]["slots"]["shape"], "=1.0.0");
+    manifest["tests"] = json!([]);
+    manifest["compatibility"]["slots"]["shape"] = json!("^2.0.0");
+    fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let rejected = run_cli(state, &["plugin", "check", package]);
+    assert!(
+        !rejected.success && rejected.combined().contains("requires contract"),
+        "{}",
+        rejected.combined()
+    );
+    assert!(!state.exists());
+    manifest["compatibility"]["slots"]["shape"] = json!("^1.0.0");
+    fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    // Valid output shape, but changes a failure into a success.
+    fs::write(
+        dir.join("shape.js"),
+        "export default function shape(input){ return {...input,ok:true,error:null}; }",
+    )
+    .unwrap();
+    for op in ["check", "install"] {
+        let rejected = run_cli(state, &["plugin", op, package]);
+        assert!(
+            !rejected.success
+                && rejected
+                    .combined()
+                    .contains("formatting preserves failure status"),
+            "{}",
+            rejected.combined()
+        );
+        assert!(!state.join("stack.json").exists());
+    }
+    let mut bad = state::load_plugin_dir(&dir).unwrap();
+    bad.manifest.compatibility = None;
+    state::persist_overlay(state, &bad).unwrap();
+    let old = json!({"active":[bad.name()]}).to_string();
+    fs::write(state.join("stack.json"), &old).unwrap();
+    let rejected = run_cli(state, &["inspect"]);
+    assert!(
+        !rejected.success && rejected.combined().contains("host contract"),
+        "{}",
+        rejected.combined()
+    );
+    fs::write(
+        dir.join("shape.js"),
+        "export default function shape(input){return input}",
+    )
+    .unwrap();
+    let mut good = state::load_plugin_dir(&dir).unwrap();
+    good.manifest.compatibility = None;
+    state::persist_overlay(state, &good).unwrap();
+    let before = inspect(state);
+    assert!(before["active_overlays"][0]["compatibility"].is_null());
+    assert_eq!(fs::read_to_string(state.join("stack.json")).unwrap(), old);
+    let result = run_cli(state, &["plugin", "install", "discover/ts-compact"]);
+    assert!(
+        result.success && result.stdout.contains("host contracts: pass"),
+        "{}",
+        result.combined()
+    );
+    let snapshot = inspect(state);
+    let stack: Value =
+        serde_json::from_slice(&fs::read(state.join("stack.json")).unwrap()).unwrap();
+    assert_eq!(
+        stack["packages"][0]["package_digest"],
+        good.package_digest()
+    );
+    assert_eq!(stack["packages"][1]["version"], "0.2.0");
+    assert_eq!(
+        stack["packages"][1]["package_digest"],
+        snapshot["active_overlays"][1]["package_digest"]
+    );
+    assert_eq!(snapshot["slots"]["discover"]["contract_version"], "1.0.0");
+    let slot = parse_stdout(&run_cli(state, &["inspect", "--slot", "shape"]), "shape");
+    assert_eq!(slot["contract_version"], "1.0.0");
+}
+
+#[tokio::test]
+async fn compatibility_predicts_real_candidate_admission_without_mutating_stack() {
+    use clay_core::{Base, Runtime, Version};
+    use codemode::base;
+    use std::sync::Arc;
+    let temp = TempDir::new("compat");
+    let state = temp.path();
+    install_overlay(state, "plugins/discover/ts-compact", "discover/ts-compact");
+    install_overlay(state, "examples/discover/aliases", "discover/aliases");
+    install_overlay(state, "plugins/policy/read-only", "policy/read-only");
+    let stack = fs::read(state.join("stack.json")).unwrap();
+    let current = parse_stdout(&run_cli(state, &["compatibility", "export"]), "export");
+    let path = state.join("candidate.json");
+    let compare = |target: &Value| {
+        fs::write(&path, serde_json::to_vec(target).unwrap()).unwrap();
+        run_cli(
+            state,
+            &["compatibility", "report", path.to_str().unwrap(), "--json"],
+        )
+    };
+    let unchanged = parse_stdout(&compare(&current), "unchanged");
+    assert_eq!(unchanged["status"], "compatible");
+    assert_eq!(unchanged["changes"], json!([]));
+    let mut candidate = current.clone();
+    candidate["version"] = json!("0.4.0");
+    candidate["slots"]["discover"]["input_schema"]["properties"]["server"] =
+        json!({"type":"string"});
+    let schema_only = parse_stdout(&compare(&candidate), "schema only");
+    assert_eq!(
+        schema_only["plugins"][0]["reasons"][0]["code"],
+        "input_schema_mismatch"
+    );
+    candidate["slots"]["discover"]["contract_version"] = json!("2.0.0");
+    let report = parse_stdout(&compare(&candidate), "breaking");
+    assert_eq!(report["status"], "blocked");
+    assert_eq!(
+        report["changes"][1],
+        json!({"op":"add","path":"/slots/discover/input_schema/properties/server","after":{"type":"string"}})
+    );
+    assert_eq!(
+        report["plugins"][1]["reasons"][2]["code"],
+        "upstream_plugin"
+    );
+    let human = run_cli(state, &["compatibility", "report", path.to_str().unwrap()]);
+    assert!(
+        human.success
+            && human.stdout.contains("discover/aliases")
+            && human.stdout.contains("policy/read-only")
+    );
+
+    // Build a separate QuickJS host with precisely the proposed Slot change.
+    let old = base::build_base().unwrap();
+    let mut slots: Vec<_> = old.slots().values().cloned().collect();
+    let discover = slots
+        .iter_mut()
+        .find(|s| s.id == base::discover_id())
+        .unwrap();
+    discover.contract_version = Some(Version::new(2, 0, 0));
+    discover.input_schema = candidate["slots"]["discover"]["input_schema"].clone();
+    let host = Base::new_named("codemode", Version::new(0, 4, 0), slots).unwrap();
+    let (table, _) = effects::build_effect_table(effects::ToolRegistry::with_builtins()).unwrap();
+    let runtime = Runtime::new(
+        host,
+        Arc::new(clay_isolate_quickjs::QuickJsIsolate::new()),
+        table,
+        state::runtime_limits(),
+    )
+    .await
+    .unwrap();
+    let packages = state::read_plugins(state).unwrap();
+    assert_eq!(packages.len(), 3);
+    for (i, plugin) in packages.into_iter().enumerate() {
+        let admission = runtime.submit(plugin).await;
+        assert_eq!(admission.is_admitted(), i == 2);
+        assert_eq!(
+            report["plugins"][i]["status"],
+            if admission.is_admitted() {
+                "compatible"
+            } else {
+                "blocked"
+            }
+        );
+    }
+    assert_eq!(fs::read(state.join("stack.json")).unwrap(), stack);
+    let mut other = current.clone();
+    other["product"] = json!("another-host");
+    assert!(!compare(&other).success);
+    other = current.clone();
+    other["format"] = json!(2);
+    assert!(!compare(&other).success);
+    other = current.clone();
+    other["slots"]["discover"]["grants"] = json!([]);
+    let denied = parse_stdout(&compare(&other), "removed grant");
+    assert_eq!(denied["plugins"][0]["reasons"][0]["code"], "grant_missing");
+    other = current.clone();
+    other["effects"]["catalog"]["rollback"] = json!("non_rollbackable");
+    let review = parse_stdout(&compare(&other), "changed effect");
+    assert_eq!(review["status"], "review");
+    assert_eq!(review["plugins"][0]["reasons"][0]["code"], "effect_changed");
+}

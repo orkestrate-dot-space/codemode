@@ -1,21 +1,16 @@
 # Codemode
 
-Codemode is a single-tool MCP gateway built on
-[Clay](https://github.com/orkestrate-dot-space/clay) v0.0.2, the
-substrate underneath it. Clay's job is narrow: it loads JavaScript
-modules into capability-checked isolates, lets named **plugins** (small
-JSON-manifest-plus-JavaScript packages, explained below) reshape those
-modules at runtime, and refuses every change until it passes admission
-(schema, capability, budget, and declared-test checks). Clay knows
-nothing about tools, catalogs, or scripts — that domain logic lives
-here, in this crate.
+Codemode is an MCP gateway with two tools. An agent uses `search` to find a tool and `execute` to run JavaScript that calls it. A user can change how Codemode discovers, runs and formats tools while the MCP session stays open.
 
-Install it standalone:
+Install v0.3.3 with stable Rust and a C toolchain. It pins [Clay v0.1.0](https://github.com/orkestrate-dot-space/clay/releases/tag/v0.1.0).
 
 ```sh
-cargo install --git https://github.com/orkestrate-dot-space/codemode
-# installs the `codemode` binary on your PATH
+cargo install --git https://github.com/orkestrate-dot-space/codemode --tag v0.3.3 --locked
+codemode --version
+codemode --demo search math
 ```
+
+From a checkout, use `cargo build --locked` or `cargo install --path . --locked`.
 
 By default `codemode` starts with an **empty tool registry**: real
 users point it at their own stdio MCP servers with
@@ -45,6 +40,87 @@ This README is written for two readers:
 
 One running example is used throughout: searching for `math_add`, then
 calling it from a script.
+
+## Check a Plugin against the product
+
+Every base Slot starts at contract version `1.0.0`. Each version can evolve independently of Codemode and the other Slots. The lint Plugin also versions its declared sub-slot. Use `codemode inspect --slot discover` to see its current contract. A new scaffold pins that Slot exactly. The bundled packages accept compatible v1 contracts.
+
+```json
+{
+  "compatibility": {
+    "product": "codemode",
+    "slots": { "discover": "^1.0.0" }
+  }
+}
+```
+
+This manifest fragment adds a requirement. Clay still checks the exact schemas, capabilities, budgets and declared tests. Legacy Plugins without this field show `compatibility: null` in the active list. A range cannot make an incompatible schema work.
+
+Codemode also runs [host-owned checks](src/contracts.rs) with synthetic Effects before a candidate can serve. Discovery may filter results but must preserve the fixture tool's identity and read-only flag. A simple JavaScript expression must preserve its value. A refused tool call must not appear successful. Formatting must preserve failure status. These checks run even when a Plugin declares zero tests. They cover specific examples, not every possible behavior.
+
+`plugin check` and `plugin install` report the package digest. `inspect` exposes it under `active_overlays`. Each normal install or removal writes the ordered package versions and SHA-256 digests to `stack.json`. Older names-only stacks remain readable and gain pins on the next normal stack write. Inspecting them leaves disk state untouched.
+
+Edit a Plugin's source directory, check the change in a separate state directory and then remove and reinstall the reviewed revision. Editing a pinned file under the state directory stops fresh startup and leaves a running MCP session on its last working stack. Restore the original bytes or remove the affected Plugin and reinstall. Keep the state directory protected. Someone who can rewrite both the package and pins can change both together.
+
+## Preview an upgrade
+
+Run the simulation from this checkout with Cargo and Python 3. It creates a temporary state directory, installs three local Plugins and edits a copy of the exported contracts. Your running MCP server and installed packages stay untouched.
+
+```sh
+sh examples/compatibility/demo.sh
+sh examples/compatibility/demo.sh --json
+```
+
+The hypothetical 0.4.0 candidate adds an optional `server` field and changes the `discover` contract from 1.0.0 to 2.0.0. Both discovery Plugins require `^1.0.0` and the exact old schema. Even without the version bump, the schema difference blocks both. The compact renderer passes only the query to the catalog and the alias fallback reconstructs the query without the filter. A migration would have to preserve server scope through both paths and test them. The read-only policy remains compatible. See the [sample JSON report](examples/compatibility/report.json).
+
+For a real upgrade, use the candidate binary to export and the current binary to read your installed stack.
+
+```sh
+./candidate/codemode compatibility export > candidate.json
+./target/debug/codemode --state-dir .clay-codemode compatibility report candidate.json --json
+```
+
+A valid report exits zero. Check `status` for `compatible`, `review` or `blocked` before proceeding. Invalid inputs and unreadable packages return an error. The JSON includes ordered Plugin digests, reason codes and contract changes with JSON Pointer paths and before/after values. A static report runs no Plugin code. Test activation separately on the candidate before upgrading.
+
+## Try a live change
+
+Run the [end-to-end test](tests/closed_loop.rs) from this checkout.
+
+```sh
+cargo test --locked --test closed_loop running_mcp_reloads_complete_stacks_and_preserves_tool_state
+```
+
+It starts one stdio server and uses separate CLI processes to install and remove Plugins. It verifies that `save` finds `kv_put` with a TypeScript signature, that a rejected update preserves the working policy and that a stored value survives the swaps.
+
+To try the same discovery change yourself, use a fresh directory for both the MCP client and the CLI. Start your client with the server command `codemode --demo --state-dir /absolute/path/to/state mcp`. Use that same absolute path below. Ask the client to search for `save` before and after each change.
+
+```sh
+state=/absolute/path/to/state
+codemode --state-dir "$state" plugin install discover/ts-compact
+codemode --state-dir "$state" plugin check examples/discover/aliases
+codemode --state-dir "$state" plugin install examples/discover/aliases
+codemode --state-dir "$state" plugin remove discover/aliases
+```
+
+The [aliases package](examples/discover/aliases) preserves ordinary matches and retries a miss using the team's vocabulary. Each invocation of `clay:prev` calls the previous search layer, so it also works with the compact formatter. Share the directory including its manifest and test, or install it on a second state directory and change the aliases independently.
+
+Before each MCP tool call the server rereads the active Plugin files and order. Only a changed stack needs a new runtime. All layers must pass fresh admission and activation before the server switches. A running call finishes first. The registry, demo data and downstream clients stay alive. A failed reload leaves the previous stack serving and emits a warning on stderr. Correct the file or change the stack and verify the behavior in that session. A successful CLI install alone does not confirm that another process loaded the change.
+
+Keep the state directory writable only by trusted operators. Management requires CLI access. Changes to downstream server configuration still require restarting the MCP server.
+
+## Author in TypeScript
+
+The [exact-match Plugin](examples/discover/exact) narrows search results when an agent already knows the full tool ID. Searching for `docs/sync` can return `docs/sync`, `docs/sync_status` and `docs/sync_all`. The Plugin keeps only the exact match. A partial query still returns the original list. It uses no direct Effects and composes with the previous discovery layer.
+
+From the Codemode root, use Node 22 or newer to compile the Plugin in a temporary directory.
+
+```sh
+work=$(mktemp -d)
+npm install --prefix "$work" https://github.com/orkestrate-dot-space/clay/releases/download/v0.1.0/orkestrate-clay-0.1.0.tgz
+"$work/node_modules/.bin/clay-plugin" examples/discover/exact "$work/exact"
+cargo run --locked -- --state-dir "$work/state" plugin check "$work/exact"
+cargo run --locked -- --state-dir "$work/state" plugin install "$work/exact"
+```
 
 ## Build and run
 
@@ -208,9 +284,11 @@ equivalent is:
 ```json
 {
   "mcp": {
-    "codemode": {
-      "type": "local",
-      "command": ["codemode", "--state-dir", "/tmp/clay-codemode-smoke", "mcp"]
+    "servers": {
+      "codemode": {
+        "type": "local",
+        "command": ["codemode", "--state-dir", "/tmp/clay-codemode-smoke", "mcp"]
+      }
     }
   }
 }
@@ -237,7 +315,8 @@ every later `search` / `execute` / `mcp` run in that state dir sees
 only the imported servers' tools:
 
 ```sh
-# Reads mcpServers (Claude Code / Cursor) and mcp (OpenCode) configs:
+# Reads mcpServers (Claude Code / Cursor) and mcp (OpenCode, including
+# the V2 nested mcp.servers container) configs:
 ./target/debug/codemode --state-dir /tmp/clay-codemode-smoke import ~/.claude.json
 # Skips itself (`codemode`) and every non-stdio
 # (url/http/sse) entry with a stderr notice, e.g.
@@ -272,7 +351,7 @@ stdio servers only.
 
 ```text
 <state-dir>/
-  stack.json                 active plugin names, in activation order
+  stack.json                 ordered names and package pins
   plugins/<name>.json       persisted submissions (name mirrored as a path)
   servers.json               imported downstream stdio servers (placeholders unexpanded)
   history.jsonl              install/remove events, including rejections
@@ -280,9 +359,9 @@ stdio servers only.
 
 **Every** CLI or MCP startup rebuilds the runtime from the fixed base
 and re-admits each persisted active plugin through the normal
-admission path before doing anything else. Nothing is
-trusted from disk: if someone tampers with a persisted plugin, the
-next startup refuses to run and prints the failing admission check.
+admission path before doing anything else. Invalid packages stop startup. Admission checks the package against the
+current contract. A modified package can still pass those checks.
+Review sources and protect the state directory separately.
 There is deliberately no force flag — restore the file, remove the
 plugin (`plugin remove <name>` recovers even when startup re-admission
 fails: it falls back to editing `stack.json` directly, and the startup
@@ -304,7 +383,7 @@ $BIN plugin list --available
 
 $BIN plugin install policy/read-only     # by short index name
 $BIN plugin install plugins/policy/read-only   # by local directory
-$BIN plugin install github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.2
+$BIN plugin install github:orkestrate-dot-space/codemode/plugins/policy/read-only@v0.3.3
 $BIN plugin list                # active plugins, one per line
 $BIN plugin check plugins/policy/read-only   # dry-run admission; installs nothing
 ```
@@ -315,11 +394,8 @@ path, or one starting with `.`/`/`), a
 `git clone --depth 1 [--branch <ref>]` into a temp directory, which is
 removed afterwards), or a short name looked up in the index. With
 `--index <path>` the lookup uses that file and a relative `source`
-resolves relative to the index file's directory first. With the
-embedded index, a relative starter source is found under
-`plugins/<path>` in the current directory (or the build-time repo
-root); if no local copy exists it is fetched as
-`github:orkestrate-dot-space/codemode/<source>@v<running version>`.
+resolves relative to the index file's directory first. The binary contains the default Index and all five starter packages.
+Installing an indexed starter works offline without a source checkout.
 Either way, `plugin install` then runs Clay admission, prints the
 plugin's requested capabilities and the four admission checks
 (schema, capability, budget, tests), and activates the plugin **only
@@ -423,6 +499,7 @@ The entry attenuates from an optional parent:
 ```json
 "declares_slots": [{
   "id": "lint",
+  "contract_version": "1.0.0",
   "parent_slot": null,
   "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"], "additionalProperties": false},
   "output_schema": {"type": "object", "properties": {"allowed": {"type": "boolean"}, "reason": {"type": ["string", "null"]}}, "required": ["allowed", "reason"], "additionalProperties": false},
@@ -441,6 +518,10 @@ declaring plugin removes it (blocked while a dependent plugin is
 active — remove the dependent first).
 
 ### Declared tests
+
+Tests are optional. An empty list passes this step. The Plugin author
+chooses the tests. Maintain independent product tests for behavior
+that must hold across all installations.
 
 Each `tests` entry names a module the plugin ships. At admission,
 Clay composes a throwaway stack (base + active plugins + this one),
@@ -492,10 +573,13 @@ $BIN --state-dir /tmp/clay-codemode-smoke search math
 # (Downstream MCP tools render as `mcp.<server>.<tool>(args: ...): Promise<unknown>;`)
 ```
 
-`name`, `input_schema`, and `read_only` pass through unchanged, so
-existing consumers keep working.
+`name` and `read_only` pass through unchanged. This Plugin replaces
+`input_schema` with `{"type":"object"}`. Keep the default discovery
+layer if your client needs the full machine-readable schema.
 
-### 2. `policy/read-only` — block mutating tools
+### 2. `policy/read-only` — demonstrate filtering by tool name
+
+This starter uses naming conventions. Enforce mandatory write restrictions in the host or service that owns the data.
 
 `extends` `policy`, grants `{call}` (declared; allowed calls forward
 through `clay:prev`, which runs the base policy under its own grants).

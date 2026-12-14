@@ -169,6 +169,22 @@ async fn call_tool(runtime: &Runtime, name: &str, arguments: &Value) -> Result<V
 /// Serve newline-delimited JSON-RPC on stdin/stdout until EOF.
 /// Parse errors are answered with `-32700` and the loop continues.
 pub async fn serve_stdio(runtime: Arc<Runtime>) -> Result<(), String> {
+    serve(runtime, None).await
+}
+
+/// Serve the same transport, watching the on-disk Plugin stack at call boundaries.
+pub async fn serve_live(
+    state: &std::path::Path,
+    registry: crate::ToolRegistry,
+) -> Result<(), String> {
+    let (live, runtime) = crate::state::LiveStack::open(state, registry).await?;
+    serve(runtime, Some(live)).await
+}
+
+async fn serve(
+    mut runtime: Arc<Runtime>,
+    mut live: Option<crate::state::LiveStack>,
+) -> Result<(), String> {
     let stdin = tokio::io::stdin();
     let mut reader = tokio::io::BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
@@ -190,6 +206,15 @@ pub async fn serve_stdio(runtime: Arc<Runtime>) -> Result<(), String> {
                 continue;
             }
         };
+        if message["method"] == "tools/call" {
+            if let Some(stack) = &mut live {
+                if let Err(error) = stack.refresh(&mut runtime).await {
+                    eprintln!(
+                        "codemode: Plugin reload failed; keeping last working stack: {error}"
+                    );
+                }
+            }
+        }
         if let Some(response) = handle_message(&runtime, &message).await {
             write_line(&mut stdout, &response).await?;
         }

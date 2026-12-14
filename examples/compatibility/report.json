@@ -1,0 +1,87 @@
+{
+  "changes": [
+    {
+      "after": "2.0.0",
+      "before": "1.0.0",
+      "op": "replace",
+      "path": "/slots/discover/contract_version"
+    },
+    {
+      "after": {
+        "type": "string"
+      },
+      "op": "add",
+      "path": "/slots/discover/input_schema/properties/server"
+    },
+    {
+      "after": "0.4.0",
+      "before": "0.3.3",
+      "op": "replace",
+      "path": "/version"
+    }
+  ],
+  "format": 1,
+  "from_version": "0.3.3",
+  "mode": "static",
+  "plugins": [
+    {
+      "name": "discover/ts-compact",
+      "package_digest": "sha256:aaa36dee1c3bdb9deceaf3a78cfbc27e4bd10fcc8454137223a5b26200855302",
+      "reasons": [
+        {
+          "actual": "2.0.0",
+          "code": "contract_mismatch",
+          "expected": "^1.0.0",
+          "severity": "blocked",
+          "slot": "discover"
+        },
+        {
+          "code": "input_schema_mismatch",
+          "severity": "blocked",
+          "slot": "discover"
+        }
+      ],
+      "slot": "discover",
+      "status": "blocked",
+      "version": "0.2.0"
+    },
+    {
+      "name": "discover/aliases",
+      "package_digest": "sha256:8f5beb4917ed3cdf0574d8b2cef00fe8d3fe7bc6c4af36bde49516beff5d27a7",
+      "reasons": [
+        {
+          "actual": "2.0.0",
+          "code": "contract_mismatch",
+          "expected": "^1.0.0",
+          "severity": "blocked",
+          "slot": "discover"
+        },
+        {
+          "code": "input_schema_mismatch",
+          "severity": "blocked",
+          "slot": "discover"
+        },
+        {
+          "code": "upstream_plugin",
+          "plugin": "discover/ts-compact",
+          "severity": "blocked",
+          "slot": "discover"
+        }
+      ],
+      "slot": "discover",
+      "status": "blocked",
+      "version": "0.1.0"
+    },
+    {
+      "name": "policy/read-only",
+      "package_digest": "sha256:c104b86337b83675b6ce4d73ed74b28bc768f1a3013d75cee882cf2becf34abe",
+      "reasons": [],
+      "slot": "policy",
+      "status": "compatible",
+      "version": "0.1.1"
+    }
+  ],
+  "product": "codemode",
+  "status": "blocked",
+  "to_version": "0.4.0"
+}

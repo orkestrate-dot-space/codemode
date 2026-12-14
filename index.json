@@ -1,7 +1,7 @@
 [
   {
     "name": "discover/ts-compact",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "slot": "discover",
     "mode": "replaces",
     "capabilities": ["catalog"],
@@ -10,7 +10,7 @@
   },
   {
     "name": "policy/read-only",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "slot": "policy",
     "mode": "extends",
     "capabilities": ["call"],
@@ -19,7 +19,7 @@
   },
   {
     "name": "policy/retry-idempotent",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "slot": "policy",
     "mode": "extends",
     "capabilities": ["call"],
@@ -28,7 +28,7 @@
   },
   {
     "name": "shape/truncate-8kb",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "slot": "shape",
     "mode": "extends",
     "capabilities": [],
@@ -37,7 +37,7 @@
   },
   {
     "name": "lint/no-while-true",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "slot": "execute",
     "mode": "extends",
     "capabilities": [],

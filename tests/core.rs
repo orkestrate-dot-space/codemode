@@ -547,9 +547,9 @@ fn cli_polish_frozen_tools_guest_envelope_version_search_and_inspect_pretty() {
         "error names the failed import: {prev_error}"
     );
 
-    // `--version` / `-V` print `codemode 0.3.2` (the crate version).
+    // `--version` / `-V` print `codemode 0.3.3` (the crate version).
     let expected_version = format!("codemode {}", env!("CARGO_PKG_VERSION"));
-    assert_eq!(expected_version, "codemode 0.3.2");
+    assert_eq!(expected_version, "codemode 0.3.3");
     for flag in ["--version", "-V"] {
         let out = run_cli(&state_dir, &[flag]);
         assert!(out.success, "{flag} failed: {}", out.combined());
@@ -1772,7 +1772,7 @@ fn cli_dedicated_help_and_help_topics_are_concise() {
                 out.stdout
             );
             assert!(
-                !out.stdout.contains("single-tool MCP gateway"),
+                !out.stdout.contains("MCP gateway"),
                 "{args:?} dumped the full top-level USAGE:\n{}",
                 out.stdout
             );
@@ -1808,7 +1808,7 @@ fn cli_dedicated_help_and_help_topics_are_concise() {
             "{args:?} dumped the full USAGE:\n{combined}"
         );
         assert!(
-            !combined.contains("single-tool MCP gateway"),
+            !combined.contains("MCP gateway"),
             "{args:?} dumped the full USAGE:\n{combined}"
         );
     }

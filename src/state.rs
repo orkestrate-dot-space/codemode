@@ -85,6 +85,17 @@ fn plugin_reset_command(state: &Path) -> String {
 #[derive(Serialize, Deserialize)]
 struct StackFile {
     active: Vec<String>,
+    // Older state directories have names only. Pin them on the next
+    // successful stack write, never as a side effect of inspecting them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packages: Option<Vec<PackagePin>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackagePin {
+    name: OverlayName,
+    version: clay_core::Version,
+    package_digest: String,
 }
 
 /// Resource limits for the parent codemode runtime. The wall time
@@ -247,9 +258,17 @@ pub fn ensure_layout(state: &Path) -> Result<(), String> {
 }
 
 pub fn read_stack(state: &Path) -> Result<Vec<OverlayName>, String> {
+    read_stack_file(state).map(|(names, _)| names)
+}
+
+type StackData = (Vec<OverlayName>, Option<Vec<PackagePin>>);
+fn read_stack_file(state: &Path) -> Result<StackData, String> {
     let path = stack_path(state);
-    if !path.exists() {
-        return Ok(Vec::new());
+    if !path
+        .try_exists()
+        .map_err(|e| format!("cannot inspect stack: {e}"))?
+    {
+        return Ok((Vec::new(), None));
     }
     let text = fs::read_to_string(&path)
         .map_err(|error| format!("cannot read stack file {}: {error}", path.display()))?;
@@ -274,19 +293,84 @@ pub fn read_stack(state: &Path) -> Result<Vec<OverlayName>, String> {
         })?;
         names.push(name);
     }
-    Ok(names)
+    if let Some(pins) = &file.packages {
+        if pins.iter().map(|p| &p.name).ne(names.iter()) {
+            return Err(format!(
+                "stack.json package order mismatch; recover with '{}'",
+                plugin_reset_command(state)
+            ));
+        }
+    }
+    Ok((names, file.packages))
+}
+
+// A reader in another process must see a complete document. Publish
+// plugin files first, then replace the activation list by rename.
+fn publish(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = file.write_all(text.as_bytes()).and_then(|_| {
+        drop(file);
+        fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 pub fn write_stack(state: &Path, names: &[OverlayName]) -> Result<(), String> {
+    let pins = names
+        .iter()
+        .map(|name| {
+            let package = load_persisted_overlay(state, name)?;
+            Ok(PackagePin {
+                name: name.clone(),
+                version: package.manifest.version.clone(),
+                package_digest: package.package_digest(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    save_stack(state, names, Some(pins))
+}
+
+/// Pin the packages that passed admission, not a second reading of the files.
+pub fn persist_stack(state: &Path, runtime: &Runtime) -> Result<(), String> {
+    let packages = runtime
+        .inspect()
+        .active_overlays
+        .into_iter()
+        .map(|p| PackagePin {
+            name: p.name,
+            version: p.version,
+            package_digest: p.package_digest,
+        })
+        .collect::<Vec<_>>();
+    let names = packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    save_stack(state, &names, Some(packages))
+}
+
+fn save_stack(
+    state: &Path,
+    names: &[OverlayName],
+    packages: Option<Vec<PackagePin>>,
+) -> Result<(), String> {
     // Writing `stack.json` is one of the few operations allowed to
     // create the state dir (callers: `plugin install` / `remove`).
     ensure_layout(state)?;
     let file = StackFile {
+        packages: packages.filter(|p| !p.is_empty()),
         active: names.iter().map(|name| name.as_str().to_string()).collect(),
     };
     let text = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("failed to serialize stack: {error}"))?;
-    fs::write(stack_path(state), format!("{text}\n"))
+    publish(&stack_path(state), &format!("{text}\n"))
         .map_err(|error| format!("cannot write stack file: {error}"))
 }
 
@@ -305,12 +389,15 @@ pub fn reset_stack(state: &Path) -> Result<(), String> {
 /// in the active list and was removed, `Ok(false)` when it was not
 /// active.
 pub fn remove_from_stack(state: &Path, name: &OverlayName) -> Result<bool, String> {
-    let mut active = read_stack(state)?;
+    let (mut active, mut pins) = read_stack_file(state)?;
     let Some(position) = active.iter().position(|candidate| candidate == name) else {
         return Ok(false);
     };
     active.remove(position);
-    write_stack(state, &active)?;
+    if let Some(pins) = &mut pins {
+        pins.remove(position);
+    }
+    save_stack(state, &active, pins)?;
     Ok(true)
 }
 
@@ -352,7 +439,7 @@ pub fn persist_overlay(state: &Path, plugin: &Overlay) -> Result<(), String> {
     }
     let text = serde_json::to_string_pretty(plugin)
         .map_err(|error| format!("failed to serialize plugin: {error}"))?;
-    fs::write(&path, format!("{text}\n"))
+    publish(&path, &format!("{text}\n"))
         .map_err(|error| format!("cannot write persisted plugin {}: {error}", path.display()))
 }
 
@@ -403,9 +490,15 @@ pub async fn build_in_memory_runtime(
     let (table, runtime_slot) = effects::build_effect_table(registry)?;
     let base = base::build_base()?;
     let isolate: Arc<dyn Isolate> = Arc::new(QuickJsIsolate::new());
-    let runtime = Runtime::new(base, isolate, table, runtime_limits())
-        .await
-        .map_err(|error| format!("failed to build runtime: {error}"))?;
+    let runtime = Runtime::new_with_contracts(
+        base,
+        isolate,
+        table,
+        runtime_limits(),
+        crate::contracts::suite(),
+    )
+    .await
+    .map_err(|error| format!("failed to build runtime: {error}"))?;
     let runtime = Arc::new(runtime);
     runtime_slot.set(Arc::clone(&runtime));
     Ok(runtime)
@@ -427,7 +520,12 @@ pub async fn build_runtime_with_registry(
     // Only the writing commands create it (`import` via
     // `save_downstream_servers`, `plugin install`/`remove` via
     // `ensure_layout` / `write_stack` / `persist_overlay`).
-    let active_names = read_stack(state)?;
+    let plugins = read_plugins(state)?;
+    attach_servers(state, &registry)?;
+    restore(state, registry, &plugins).await
+}
+
+fn attach_servers(state: &Path, registry: &effects::ToolRegistry) -> Result<(), String> {
     // Downstream stdio servers from servers.json attach lazily:
     // nothing spawns until a catalog/call (or the guest mcp proxy
     // build) first needs that server.
@@ -435,18 +533,49 @@ pub async fn build_runtime_with_registry(
     if !downstream_defs.is_empty() {
         registry.set_downstream_pool(DownstreamPool::from_defs(downstream_defs));
     }
-    let runtime = build_in_memory_runtime(registry).await?;
+    Ok(())
+}
 
-    for name in &active_names {
-        let remove_command = plugin_remove_command(state, name);
+/// Read the ordered packages and verify any recorded pins without running code.
+pub fn read_plugins(state: &Path) -> Result<Vec<Overlay>, String> {
+    let (names, packages) = read_stack_file(state)?;
+    let mut plugins = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
         let plugin = load_persisted_overlay(state, name).map_err(|error| {
             format!(
-                "startup re-admission failed: {error}; recovery: \
-                 run '{remove_command}' or edit {}",
+                "startup re-admission failed: {error}; recovery: run '{}' or edit {}",
+                plugin_remove_command(state, name),
                 stack_path(state).display()
             )
         })?;
-        let report = runtime.submit(plugin).await;
+        if let Some(pins) = &packages {
+            let pin = &pins[index];
+            if plugin.manifest.version != pin.version
+                || plugin.package_digest() != pin.package_digest
+            {
+                return Err(format!(
+                    "Plugin '{name}' package digest mismatch with stack.json; restore the original package or run '{}' and reinstall from reviewed source",
+                    plugin_remove_command(state, name)
+                ));
+            }
+        }
+        plugins.push(plugin);
+    }
+    Ok(plugins)
+}
+
+/// Restore precisely the snapshot we compared, without reading it twice.
+async fn restore(
+    state: &Path,
+    registry: effects::ToolRegistry,
+    plugins: &[Overlay],
+) -> Result<Arc<Runtime>, String> {
+    let runtime = build_in_memory_runtime(registry).await?;
+    for plugin in plugins {
+        let name = plugin.name();
+        let remove_command = plugin_remove_command(state, name);
+        let report = runtime.submit(plugin.clone()).await;
+
         if !report.is_admitted() {
             let detail = format_checks(&report);
             append_history(
@@ -482,6 +611,63 @@ pub async fn build_runtime_with_registry(
         })?;
     }
     Ok(runtime)
+}
+
+/// MCP reloads happen between requests. Keep the tool registry (including
+/// live downstream clients), but give each candidate its own effect table.
+pub(crate) struct LiveStack {
+    state: PathBuf,
+    registry: effects::ToolRegistry,
+    active: Vec<Overlay>,
+    failed: Option<Vec<Overlay>>,
+}
+
+impl LiveStack {
+    pub(crate) async fn open(
+        state: &Path,
+        registry: effects::ToolRegistry,
+    ) -> Result<(Self, Arc<Runtime>), String> {
+        let active = read_plugins(state)?;
+        attach_servers(state, &registry)?;
+        let runtime = restore(state, registry.clone(), &active).await?;
+        Ok((
+            Self {
+                state: state.into(),
+                registry,
+                active,
+                failed: None,
+            },
+            runtime,
+        ))
+    }
+
+    pub(crate) async fn refresh(&mut self, runtime: &mut Arc<Runtime>) -> Result<(), String> {
+        // An explicit empty stack (remove/reset) is distinct from missing
+        // state. Never silently drop a policy if the directory disappears.
+        if !self.active.is_empty() && !stack_path(&self.state).is_file() {
+            return Err("missing stack.json; use plugin reset to clear the stack".into());
+        }
+        let next = read_plugins(&self.state)?;
+        if next == self.active {
+            self.failed = None;
+            return Ok(());
+        }
+        if self.failed.as_ref() == Some(&next) {
+            return Ok(());
+        }
+        match restore(&self.state, self.registry.clone(), &next).await {
+            Ok(candidate) => {
+                *runtime = candidate;
+                self.active = next;
+                self.failed = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.failed = Some(next);
+                Err(error)
+            }
+        }
+    }
 }
 
 /// Rebuild the runtime with an empty registry (the real-user

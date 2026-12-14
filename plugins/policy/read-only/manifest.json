@@ -1,6 +1,7 @@
 {
   "name": "policy/read-only",
-  "version": "0.1.0",
+  "compatibility": {"product":"codemode","slots":{"policy":"^1.0.0"}},
+  "version": "0.1.1",
   "extends": "policy",
   "required_capabilities": [
     {"effect": "call", "constraint": null}

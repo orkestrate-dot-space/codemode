@@ -1,6 +1,6 @@
 # Codemode — agent instructions
 
-Standalone `codemode` crate (v0.3.2): a single-tool MCP gateway over
+Standalone `codemode` crate (v0.3.3): a two-tool MCP gateway over
 Clay. Agents `search` for tools, then run a short JavaScript script
 with `execute`; every `tools.call(...)` (and every frozen
 `mcp.<server>.<tool>(...)` proxy call, which is exactly
@@ -19,9 +19,10 @@ env, `eval`, or timers).
   demo tools via `ToolRegistry::with_builtins()` /
   `with_builtin_tools()`), and the guest `run_script` wrapper.
 - `src/downstream.rs` — lazy stdio MCP client pool; `import` parses
-  `mcpServers` (Claude Code / Cursor) and `mcp` (OpenCode) configs,
-  skipping self-references (name or command token `codemode`) and
-  non-stdio entries.
+  `mcpServers` (Claude Code / Cursor) and `mcp` (OpenCode, including
+  the V2 nested `mcp.servers` container) configs, skipping
+  self-references (name or command token `codemode`) and non-stdio
+  entries.
 - `src/state.rs` — `--state-dir` persistence (`stack.json`,
   `plugins/<name>.json`, `servers.json`, `history.jsonl`) and
   runtime builders. `build_runtime` = empty registry (real-user
@@ -31,11 +32,11 @@ env, `eval`, or timers).
   `git clone --depth 1` into a temp dir (cleanup afterwards), `plugin install`
   source resolution (local dir → `github:` → index name; relative
   index sources resolve against the `--index` file's directory, the
-  CWD, then the build-time repo root, with a GitHub fallback to this
-  repo at the running version for the embedded index), and `plugin new`
+  CWD, then the build-time repo root for custom indices; the
+  default index and its five starter packages ship in the binary), and `plugin new`
   scaffolding (exact `base.rs` slot schemas + a passing declared test).
-- `src/main.rs` — CLI with exactly seven top-level commands (`search`,
-  `execute`, `import`, `inspect`, `mcp`, `skill`, `plugin`), where
+- `src/main.rs` — CLI with nine top-level commands (`compatibility`, `search`,
+  `execute`, `import`, `servers`, `inspect`, `mcp`, `skill`, `plugin`), where
   `plugin` groups `list` (`--available` for index starters), `install`,
   `remove` (alias `rm`), `new`, and `check` (dry-run admission including
   throwaway activation on a per-process runtime; nothing persisted). `plugin` with no subcommand (or `--help`)
@@ -45,7 +46,8 @@ env, `eval`, or timers).
   imported downstream tools are visible. Public copy says **Plugin**
   (never the internal term).
 - `src/mcp.rs` — stdio JSON-RPC MCP server exposing `search` +
-  `execute` over the same slots as the CLI.
+  `execute` over the same slots as the CLI. Reload changed Plugins as a complete
+  candidate before tool calls and retain the registry across swaps.
 - `index.json` — the five starter plugins (`name`, `version`, `slot`,
   `mode`, `capabilities`, `description`, `source` = `plugins/<path>`),
   embedded in the binary and readable via `--index <path>`.
@@ -61,8 +63,7 @@ env, `eval`, or timers).
 
 ## Invariants
 
-- Depends on `clay-core` + `clay-isolate-quickjs` at Clay `v0.0.2`
-  (git tag, `orkestrate-dot-space/clay`). The only other deps are
+- Depends on `clay-core` + `clay-isolate-quickjs` pinned to the Clay v0.1.0 Git tag. The only other deps are
   `serde`, `serde_json`, `tokio` — do not add crates.
 - Never bypasses Clay admission: every persisted plugin is
   re-admitted on every startup; nothing from disk runs without passing

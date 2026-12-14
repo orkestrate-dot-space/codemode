@@ -1,0 +1,58 @@
+{
+  "name": "discover/exact",
+  "compatibility": {"product":"codemode","slots":{"discover":"^1.0.0"}},
+  "version": "0.1.0",
+  "required_capabilities": [],
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "tools": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "input_schema": {
+              "type": "object"
+            },
+            "read_only": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "name",
+            "description",
+            "input_schema",
+            "read_only"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "required": [
+      "tools"
+    ],
+    "additionalProperties": false
+  },
+  "tests": [
+    "test/check"
+  ],
+  "extends": "discover"
+}
