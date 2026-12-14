@@ -2,6 +2,20 @@
 
 Codemode is an MCP gateway with two tools. An agent uses `search` to find a tool and `execute` to run JavaScript that calls it. A user can change how Codemode discovers, runs and formats tools while the MCP session stays open.
 
+## Run with npm
+
+Use Node.js 18+ on Linux or macOS 11+ (x64 or arm64), or Windows x64. The [npm package](https://www.npmjs.com/package/@orkestrate/codemode) includes the prebuilt Rust CLI.
+
+```sh
+npx @orkestrate/codemode
+npx @orkestrate/codemode --demo search math
+npx @orkestrate/codemode --demo execute 'return await tools.call("math_add", {a: 2, b: 3})'
+```
+
+For a persistent `codemode` command, run `npm install -g @orkestrate/codemode`. See [npm setup](npm/README.md) for the stdio MCP configuration. Users upgrading from the v0.2 TypeScript CLI should start with a fresh state directory and import their stdio servers.
+
+## Install from source
+
 Install v0.3.3 with stable Rust and a C toolchain. It pins [Clay v0.1.0](https://github.com/orkestrate-dot-space/clay/releases/tag/v0.1.0).
 
 ```sh

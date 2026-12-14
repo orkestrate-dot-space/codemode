@@ -2,3 +2,6 @@
 .clay-codemode
 .codemode
 **/*.rs.bk
+
+/npm/prebuilt/
+/npm/*.tgz

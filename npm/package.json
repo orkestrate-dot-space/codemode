@@ -1,0 +1,20 @@
+{
+  "name": "@orkestrate/codemode",
+  "version": "0.3.3",
+  "description": "Run MCP tools from JavaScript through a two-tool gateway with live Plugins. Prebuilt Codemode CLI and stdio MCP server.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/orkestrate-dot-space/codemode.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/orkestrate-dot-space/codemode#readme",
+  "bin": { "codemode": "cli.cjs" },
+  "files": ["cli.cjs", "prebuilt", "THIRD-PARTY.txt"],
+  "engines": { "node": ">=18" },
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
+  "scripts": {
+    "prepack": "node verify.cjs",
+    "test": "node test.cjs"
+  }
+}
