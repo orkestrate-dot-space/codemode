@@ -33,6 +33,7 @@ async function connected(): Promise<string> {
   if (!all.length) return 'Nothing is connected yet.'
   return `Connected now:\n${all.map((s) => {
     const groups = [...new Set(s.tools.filter((t) => t.as.includes('.')).map((t) => t.as.split('.')[0]!))]
-    return `- ${s.name}${s.about ? `: ${s.about}` : ''}${groups.length ? ` (${groups.join(', ')})` : ''}`
+    const count = `${s.tools.length} ${s.tools.length === 1 ? 'tool' : 'tools'}`
+    return `- ${s.name} (${count})${s.about ? `: ${s.about}` : ''}${groups.length ? ` (${groups.join(', ')})` : ''}`
   }).join('\n')}`
 }
