@@ -1,7 +1,8 @@
 // Which Liquid apps and MCP servers are connected, and how each is reached. A call to one of their tools comes from `policy`.
 // Local servers are processes that `pipes` holds, so this plugin can change while they run.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { appDir, call, callerInstance, state, stopped } from 'liquid'
@@ -15,16 +16,22 @@ interface Offered { name: string, description?: string, inputSchema?: any, outpu
  * plugin `worktree` of a Liquid app. */
 interface Tool extends Offered { id: string, as: string }
 interface Listed { tools: Tool[], at: number }
+interface Breaker { failures: number, openUntil: number, lastError?: string, probing: boolean }
 
 const START_SECONDS = 60      // the first start of a server with npx downloads it; `--start-seconds` says otherwise for one
 const FRESH_MS = 30_000       // how long a list of tools is used without asking the server again
 
 const servers = state<Server>('servers')
+const httpSessions = state<{ session?: string, version?: string }>('httpSessions')
+const configs = state<string>('configHashes')
 /** What each server offered when it was last asked, so that a script can start without waiting for all of them. */
 const known = state<Tool[]>('known')
 const lists = new Map<string, Listed>()
 const asking = new Map<string, Promise<Tool[]>>()
 const sites = new Map<string, { of: string, http: Http }>()
+const configHashes = new Map<string, string>()
+const breakers = new Map<string, Breaker>()
+const sessionWrites = new Map<string, Promise<void>>()
 
 /** A name as a script writes it: tools.my_server.list_issues for my-server and list-issues. */
 const written = (name: string): string => name.replace(/[^A-Za-z0-9_$]/g, '_').replace(/^(?=\d)/, '_')
@@ -114,8 +121,12 @@ export async function disconnect({ name }: { name: string }) {
   if (!await servers.get(name)) throw new Error(await noServer(name))
   await servers.remove(name)
   await known.remove(name)
+  await httpSessions.remove(name)
+  await configs.remove(name)
+  configHashes.delete(name)
+  breakers.delete(name)
   await call('policy.forget', { server: name })
-  try { await hangUp(name) } finally { await deleteTokens(name) }
+  try { await hangUp(name) } finally { await deleteTokens(name); await httpSessions.remove(name) }
   return `Disconnected ${name}.`
 }
 
@@ -128,6 +139,8 @@ export async function login({ name }: { name: string }) {
   const old = sites.get(name)
   sites.delete(name)
   if (old) await old.http.close().catch(() => {})
+  await sessionWrites.get(name)?.catch(() => {})
+  await httpSessions.remove(name)
   await authorizeOAuth(name, expand(s.url), { headers: filled(s.headers ?? {}) })
   return `Signed in to ${name}.`
 }
@@ -152,6 +165,42 @@ export async function apps() {
   const mine = realpathSync(appDir())
   const left = installed().filter((a) => !taken.has(a.folder) && existsSync(a.folder) && realpathSync(a.folder) !== mine)
   return left.length ? `${left.map((a) => `${a.name}  ${a.folder}`).join('\n')}\n\nTo connect one: ${command()} connect NAME, or with a name of your choice: connect NAME --folder FOLDER` : 'There are no other Liquid apps.'
+}
+
+/** The SDKs that connected Liquid apps offer, from their lib folder. @readonly */
+export async function sdks({ server }: { server?: string } = {}) {
+  const all = (await servers.all()).filter(({ value }) => !!value.app)
+  if (server) {
+    const one = await servers.get(server)
+    if (!one) throw new Error(await noServer(server))
+    if (!one.app) throw new Error(`${server} is not a Liquid app`)
+  }
+  const out: { server: string, name: string, id: string }[] = []
+  for (const { key, value } of all) {
+    if (server && key !== server) continue
+    let files: string[]
+    try { files = readdirSync(join(value.app!, 'lib')) } catch { continue }
+    const names = new Set<string>()
+    for (const file of files) {
+      const m = /^([A-Za-z0-9_-]+)\.(ts|js)$/.exec(file)
+      if (m) names.add(m[1]!)
+    }
+    for (const name of [...names].sort()) out.push({ server: key, name, id: `sdk/${key}/${name}` })
+  }
+  return out
+}
+
+/** Reads one SDK of a connected Liquid app. @readonly */
+export async function sdk({ server, name }: { server: string, name: string }) {
+  const s = await servers.get(server)
+  if (!s) throw new Error(await noServer(server))
+  if (!s.app) throw new Error(`${server} is not a Liquid app`)
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(`"${name}" is not an SDK name. Use letters, digits, _ and -`)
+  for (const ext of ['ts', 'js']) {
+    const file = join(s.app, 'lib', `${name}.${ext}`)
+    if (existsSync(file)) return { id: `sdk/${server}/${name}`, source: readFileSync(file, 'utf8') }
+  }
+  throw new Error(`${server} has no SDK ${name}`)
 }
 
 /** For the other plugins: what each server offered when it was last asked, or offers now when `now` is given. */
@@ -269,8 +318,72 @@ function ask(name: string, s: Server): Promise<Tool[]> {
 const startTime = (s: Server): number => s.startSeconds === 0 ? 1e9 : s.startSeconds ?? START_SECONDS
 const HELLO = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
 
+function configHash(s: Server): string {
+  const sorted = (record?: Record<string, string>): Record<string, string> | undefined => record
+    ? Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]!]))
+    : undefined
+  const config = JSON.stringify([s.command ?? null, s.cwd ?? null, sorted(s.env) ?? null, s.url ?? null, sorted(s.headers) ?? null])
+  return createHash('sha256').update(config).digest('hex')
+}
+async function checkConfig(name: string, s: Server): Promise<void> {
+  const hash = configHash(s)
+  let old = configHashes.get(name)
+  if (old === undefined) {
+    old = await configs.get(name)
+    if (old !== undefined) configHashes.set(name, old)
+  }
+  if (old !== undefined && old !== hash) {
+    await hangUp(name)
+    await httpSessions.remove(name)
+  }
+  if (old !== hash) {
+    configHashes.set(name, hash)
+    await configs.set(name, hash)
+  }
+}
+
+const OPEN_AFTER = 3
+const MAX_COOLDOWN_MS = 30_000
+const circuitCooldown = (failures: number): number => Math.min(MAX_COOLDOWN_MS, 2_000 * 2 ** Math.max(0, failures - OPEN_AFTER))
+function enterCircuit(name: string): void {
+  const breaker = breakers.get(name)
+  if (!breaker) return
+  const now = Date.now()
+  if (breaker.openUntil > now) {
+    const wait = Math.max(1, Math.ceil((breaker.openUntil - now) / 1000))
+    throw new Error(`${name} is unavailable: the circuit is open after ${breaker.failures} failures (${breaker.lastError ?? 'no answer'}). Try again in ${wait} s`)
+  }
+  if (breaker.openUntil > 0) {
+    if (breaker.probing) throw new Error(`${name} is unavailable: waiting for the circuit's retry after ${breaker.failures} failures (${breaker.lastError ?? 'no answer'})`)
+    breaker.probing = true
+  }
+}
+function passCircuit(name: string): void {
+  breakers.delete(name)
+}
+function failCircuit(name: string, e: unknown): void {
+  const now = Date.now()
+  const message = e instanceof Error ? e.message : String(e)
+  const breaker = breakers.get(name) ?? { failures: 0, openUntil: 0, probing: false }
+  breaker.failures += 1
+  breaker.lastError = message
+  breaker.probing = false
+  breaker.openUntil = breaker.failures >= OPEN_AFTER ? now + circuitCooldown(breaker.failures) : 0
+  breakers.set(name, breaker)
+}
+function saveSession(name: string, session: { session?: string, version?: string }): void {
+  const previous = sessionWrites.get(name) ?? Promise.resolve()
+  const write = previous.catch(() => {}).then(async () => {
+    if (session.session !== undefined || session.version !== undefined) await httpSessions.set(name, session)
+    else await httpSessions.remove(name)
+  }).catch(() => {})
+  sessionWrites.set(name, write)
+}
+
 /** Sends a request and gives its result. Without `seconds` it waits as long as the caller does. */
 async function send(name: string, s: Server, method: string, params: object, seconds?: number): Promise<any> {
+  await checkConfig(name, s)
+  let http: Http | undefined
   if (s.url) {
     const headers = filled(s.headers ?? {})
     const of = JSON.stringify([s.url, headers, !!s.oauth])
@@ -282,21 +395,38 @@ async function send(name: string, s: Server, method: string, params: object, sec
           if (!token) throw new Error(`the sign-in for ${name} is missing or has expired. Sign in again: ${command()} login ${name}`)
         },
       } : undefined
-      sites.set(name, { of, http: new Http(expand(s.url), headers, HELLO, auth) })
+      const initial = await httpSessions.get(name)
+      sites.set(name, {
+        of,
+        http: new Http(expand(s.url), headers, HELLO, auth, initial, (session) => saveSession(name, session)),
+      })
     }
-    return answer(await sites.get(name)!.http.request(method, params, seconds, stopped()))
+    http = sites.get(name)!.http
   }
-  for (const again of [true, false]) {
-    await call('pipes.open', {
-      name, command: s.command!.map(expand), cwd: s.cwd, env: filled(s.env ?? {}),
-      first: [{ method: 'initialize', params: HELLO, seconds: startTime(s) }, { method: 'notifications/initialized' }],
-    })
-    const a = await call('pipes.ask', { name, method, params, ...(seconds !== undefined ? { seconds } : {}), cancel: 'notifications/cancelled' }, { signal: stopped() })
-    if (a.late) throw new Error(a.late.why)
-    if (!a.gone) return answer(a)
-    if (a.gone.sent) throw new Error(`the server stopped before it answered (${a.gone.why}). What was asked may have been done. It is started again at the next call`)
-    if (!again) throw new Error(`the server stops as soon as it is started: ${a.gone.why}`)
+  let raw: any
+  enterCircuit(name)
+  try {
+    if (s.url) {
+      raw = await http!.request(method, params, seconds, stopped())
+    } else {
+      for (const again of [true, false]) {
+        await call('pipes.open', {
+          name, command: s.command!.map(expand), cwd: s.cwd, env: filled(s.env ?? {}),
+          first: [{ method: 'initialize', params: HELLO, seconds: startTime(s) }, { method: 'notifications/initialized' }],
+        })
+        const a = await call('pipes.ask', { name, method, params, ...(seconds !== undefined ? { seconds } : {}), cancel: 'notifications/cancelled' }, { signal: stopped() })
+        if (a.late) throw new Error(a.late.why)
+        if (!a.gone) { raw = a; break }
+        if (a.gone.sent) throw new Error(`the server stopped before it answered (${a.gone.why}). What was asked may have been done. It is started again at the next call`)
+        if (!again) throw new Error(`the server stops as soon as it is started: ${a.gone.why}`)
+      }
+    }
+  } catch (e) {
+    failCircuit(name, e)
+    throw e
   }
+  passCircuit(name)
+  return answer(raw)
 }
 function answer(a: any): any {
   if (a.error) throw new Error(a.error.message ?? JSON.stringify(a.error))
@@ -304,9 +434,13 @@ function answer(a: any): any {
 }
 async function hangUp(name: string): Promise<void> {
   lists.delete(name)
+  configHashes.delete(name)
+  breakers.delete(name)
+  await configs.remove(name).catch(() => {})
   const site = sites.get(name)
   sites.delete(name)
   if (site) await site.http.close().catch(() => {})
+  await sessionWrites.get(name)?.catch(() => {})
   await call('pipes.close', { name })
 }
 
