@@ -148,7 +148,7 @@ test('a Liquid app is connected by its name, and shows only what it shows to age
 
 test('a Liquid app says what its tools give and which only read, and what changed in it stays out of the value', async () => {
   const found = (await agent.call('search', { query: 'size', server: 'notes' })).text
-  expect(found).toMatch(/\/\*\* How much there is\. \*\/\n\s*size\(\): Promise<\{\n\s*notes: number\n\s*\/\*\* The longest title\. \*\/\n\s*longest: string \| null\n\s*\}>/)
+  expect(found).toMatch(/\/\*\* (?:@readonly )?How much there is\. \*\/\n\s*size\(\): Promise<\{\n\s*notes: number\n\s*\/\*\* The longest title\. \*\/\n\s*longest: string \| null\n\s*\}>/)
   expect(await agent.run('return await tools.notes.size()')).toMatchObject({ longest: null })
   const f = join(NOTES, 'plugins/notes/index.ts')
   writeFileSync(f, readFileSync(f, 'utf8') + '\nexport const later = () => 1')
@@ -160,7 +160,7 @@ test('a Liquid app says what its tools give and which only read, and what change
 test('the description of search says what is connected, and an agent hears when that changes', async () => {
   const about = async (a: Agent) => (await a.ask('tools/list').answer).tools.find((t: any) => t.name === 'search').description
   const other = new Agent()
-  expect(await about(other)).toEndWith('Connected now:\n- crm\n- notes: Keeps notes (tags)')
+  expect(await about(other)).toEndWith('Connected now:\n- crm (10 tools)\n- notes (5 tools): Keeps notes (tags)')
   await good('connect', 'second', '--', 'bun', FAKE)
   const before = other.heard.length
   await other.run('return 1')

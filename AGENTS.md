@@ -22,7 +22,9 @@ for the person you work for to decide.
 | what agents are told of the connected servers before they search | `plugins/agents/index.ts` |
 | how the tools of a server are named in scripts | `named` in `plugins/servers/index.ts` |
 | what a script gets from an answer | `plugins/servers/value.ts` |
-| MCP over HTTP | `plugins/servers/http.ts` |
+| MCP over HTTP & OAuth | `plugins/servers/http.ts`, `plugins/servers/oauth.ts` |
+| config auto-import & `doctor` | `plugins/import/index.ts` |
+| policy audit log | `audit.jsonl` in `plugins/policy` folder (`audit` tool) |
 | the processes of the local servers | `plugins/liquid/pipes`. **Any change there restarts all of them** |
 
 A call goes `script.exec` > `policy.run` > `servers.use` > `pipes.ask`, or HTTP. `servers.use` refuses anyone but `policy`.

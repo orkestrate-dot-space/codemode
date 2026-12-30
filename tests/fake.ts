@@ -49,6 +49,7 @@ if (port) {
   Bun.serve({ port, idleTimeout: 0, async fetch(r) {
     if (r.headers.get('authorization') !== 'Bearer sesame') return new Response('no', { status: 401 })
     if (new URL(r.url).pathname === '/forget') { session++; return new Response('ok') }      // as a server that was started again
+    if (r.method === 'DELETE') return new Response(null, { status: 204 })
     const m: any = await r.json()
     if (m.method === 'initialize') return Response.json(await answer(m), { headers: { 'mcp-session-id': `s${session}` } })
     if (r.headers.get('mcp-session-id') !== `s${session}`) return new Response('no such session', { status: 404 })

@@ -11,8 +11,18 @@ const open = await tools.github.list_issues({ owner: 'acme', repo: 'shop' })
 for (const i of open.filter((i) => i.comments > 5)) await tools.tasks.add({ title: i.title })
 ```
 
-A Liquid app with several plugins keeps them apart: `tools.openswarm.worktree.create(...)`, `tools.openswarm.check.all(...)`. While it
-waits for something, a script can `await sleep(ms)`.
+A Liquid app with several plugins keeps them apart: `tools.openswarm.worktree.create(...)`, `tools.openswarm.check.all(...)`. Scripts also have `sleep(ms)`, `map(items, fn, opts)`, `mapSettled(items, fn, opts)`, `retry(fn, opts)`, and read-only `resources.SERVER.list/read` and `prompts.SERVER.list/get`.
+
+```sh
+codemode run - <<'TS'         # run a script from stdin (or a file path)
+return await map([1, 2, 3], (n) => n * 2, { concurrency: 2 })
+TS
+codemode import               # auto-discover MCP configs (Claude Code, OpenCode, omp, Cursor, VS Code), read-only
+codemode doctor               # check Liquid, Bun, and connected servers
+codemode audit                # inspect the append-only 0o600 policy audit log
+```
+
+Background runs are available through `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume`.
 
 codemode is a [Liquid](https://github.com/orkestrate-dot-space/liquid) app: its source is yours, and an agent can change it
 while it works. An agent that runs scripts over its tools by itself does not need codemode. Connect it to your apps directly.
