@@ -55,7 +55,7 @@ const liveJobs = new Map<string, LiveJob>()
  * The script has `tools.SERVER.TOOL(input)` (or `tools.SERVER.GROUP.TOOL(input)` as `search` shows it),
  * `resources.SERVER.list()`/`.read(uri)`, `prompts.SERVER.list()`/`.get(name, args)`,
  * `args`, `console.log`, `sleep(ms)`, `map(items, fn, opts)`, `mapSettled(items, fn, opts)`,
- * `retry(fn, opts)`, and `await search('words')`.
+ * `retry(fn, opts)`, `sliceResult(id, offset?, length?)`, and `await search('words')`.
  * Use Promise.all or map for calls that do not wait for each other. It has no files or network of its own. Return only what you need.
  */
 export async function exec({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, maxCalls = 0, maxOutput = MAX_OUTPUT }: {
@@ -1030,7 +1030,7 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
 function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: number, ran: Ran): Record<string, unknown> {
   let made = 0
   const use = (server: string, tool: string) => Host.fn(async ([input], { signal }) => {
-    if (maxCalls > 0 && ++made > maxCalls) throw Host.fail('TooManyCalls', `the script may make ${maxCalls} tool calls, as maxCalls says`)
+    if (maxCalls > 0 && ++made > maxCalls) throw Host.fail('TooManyCalls', `the script may make at most ${maxCalls} tool calls; raise maxCalls to allow more`)
     const name = `${server}.${tool}`
     if (input !== undefined && (typeof input !== 'object' || input === null || Array.isArray(input))) throw Host.fail('WrongInput', `${name} takes one object, such as { id: 1 }`)
     let r: { value?: unknown, news?: string, blocked?: string }
@@ -1134,7 +1134,7 @@ function cut(text: string, most: number): string {
   const file = join(dir, `${id}.txt`)
   writeFileSync(file, text, { mode: 0o600 })
   for (const old of readdirSync(dir).sort().slice(0, -KEEP)) rmSync(join(dir, old), { force: true })
-  return `${text.slice(0, most)}\n[Cut: ${most} of ${text.length} characters shown (id=${id}). All of it is in ${file}. To see more here, return less or give maxOutput; 0 is no limit.]`
+  return `${text.slice(0, most)}\n[Cut: ${most} of ${text.length} characters shown (id=${id}). All of it is in ${file}. To see more here, return less or give maxOutput; 0 is no limit. In a script: sliceResult("${id}", offset, length).]`
 }
 
 /** A version in which scripts do not run is refused. */

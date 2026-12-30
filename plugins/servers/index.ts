@@ -111,7 +111,7 @@ export async function connect({ name, folder: at, url, header, env, cwd, writes,
   return [
     `Connected ${name}: ${tools.length} tool${tools.length === 1 ? '' : 's'}, ${tools.length - blocked.length} of them ready to use.`,
     ...(refused ? [`--writes had no effect: ${refused}.`] : []),
-    ...(blocked.length ? [`${blocked.length} may change something, or do not say that they only read, and are refused until you allow them:\n  ${blocked.join(', ')}\nTo allow some:  ${command()} allow ${name} ${quoted(blocked[0])}\nTo allow all:   ${command()} allow ${name}`] : []),
+    ...(blocked.length ? [`${blocked.length} tool${blocked.length === 1 ? '' : 's'} not marked read-only and blocked until allowed:\n  ${blocked.join(', ')}\nTo allow some:  ${command()} allow ${name} ${quoted(blocked[0])}\nTo allow all:   ${command()} allow ${name}`] : []),
     ...(plain.length ? [`${plain.join(', ')}: saved as you typed it. To keep a key out of codemode's data, write '\${NAME}' instead and put NAME=... in ${join(appDir(), 'plugins/servers/.env')}`] : []),
   ].join('\n')
 }
@@ -135,7 +135,7 @@ export async function login({ name }: { name: string }) {
   const s = await servers.get(name)
   if (!s) throw new Error(await noServer(name))
   if (!s.url) throw new Error(`${name} is not an HTTP server`)
-  if (!s.oauth) throw new Error(`${name} was not connected with --oauth. Reconnect it with --oauth to sign in through the browser`)
+  if (!s.oauth) throw new Error(`${name} was not connected with --oauth. Disconnect it to clear its allow rules, then connect with --oauth: ${command()} disconnect ${name}, then ${command()} connect ${name} --url URL --oauth`)
   const old = sites.get(name)
   sites.delete(name)
   if (old) await old.http.close().catch(() => {})

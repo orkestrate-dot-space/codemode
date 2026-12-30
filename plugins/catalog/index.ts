@@ -23,7 +23,7 @@ interface Found { server: string, tool: Tool, blocked: boolean, score: number, m
 
 /**
  * Finds tools for `exec` and shows how to call them, as TypeScript. Without a query it lists the names of all tools by server.
- * Search before writing a script: the names and inputs are not to be guessed.
+ * Search before writing a script: the names and inputs are not to be guessed. Inside `exec`, use `await search('words')`.
  * @readonly
  */
 export async function search({ query, server, limit = LIMIT }: {
