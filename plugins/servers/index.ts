@@ -6,10 +6,11 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { appDir, call, callerInstance, state, stopped } from 'liquid'
 import { Http } from './http.ts'
+import { authorizeOAuth, deleteTokens, getValidToken, refreshOAuthToken } from './oauth.ts'
 import { valueOf } from './value.ts'
 
-interface Server { command?: string[], cwd?: string, env?: Record<string, string>, url?: string, headers?: Record<string, string>, /** The folder of a Liquid app. */ app?: string, startSeconds?: number }
-interface Offered { name: string, description?: string, inputSchema?: any, outputSchema?: any, annotations?: { readOnlyHint?: boolean }, _meta?: Record<string, unknown> }
+interface Server { command?: string[], cwd?: string, env?: Record<string, string>, url?: string, headers?: Record<string, string>, oauth?: boolean, /** The folder of a Liquid app. */ app?: string, startSeconds?: number }
+interface Offered { name: string, description?: string, inputSchema?: any, outputSchema?: any, annotations?: { readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean, openWorldHint?: boolean }, _meta?: Record<string, unknown> }
 /** `id` is what is kept of a tool when a person allows it. `as` is how a script writes it: `add`, or `worktree.create` for a tool of the
  * plugin `worktree` of a Liquid app. */
 interface Tool extends Offered { id: string, as: string }
@@ -43,13 +44,15 @@ const quoted = (s: string): string => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.rep
  * or one elsewhere, with --url. Its tools that only read can be used at once. The others are refused until you allow them:
  * all of them with --writes, or some later with `allow`. Write keys as '${NAME}' and put them in plugins/servers/.env.
  */
-export async function connect({ name, folder: at, url, header, env, cwd, writes, terminal, startSeconds, command: words }: {
+export async function connect({ name, folder: at, url, header, env, cwd, writes, terminal, startSeconds, oauth, command: words }: {
   /** What scripts call it: letters, digits and _. */
   name: string
   /** The folder of a Liquid app. */
   folder?: string
   /** The address of an MCP server that is reached over HTTP. */
   url?: string
+  /** Sign in to an --url server through the browser with OAuth 2.1. Tokens are kept outside the server settings. */
+  oauth?: boolean
   /** For --url, such as Authorization='Bearer ${LINEAR_TOKEN}'. */
   header?: Record<string, string>
   /** Environment variables for the command. */
@@ -68,11 +71,12 @@ export async function connect({ name, folder: at, url, header, env, cwd, writes,
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`"${name}" cannot be a name in a script. Use letters, digits and _, such as ${written(name || 'files')}`)
   if (await servers.get(name)) throw new Error(`there is a server ${name} already. To replace it, first: ${command()} disconnect ${name}`)
   if ([at, url, words?.length].filter(Boolean).length > 1) throw new Error('give one of --folder, --url and a command after --')
+  if (oauth && !url) throw new Error('--oauth is only for an MCP server reached with --url')
   if (writes && !(terminal && await call('policy.askable', { terminal }))) throw new Error('--writes takes a person who types yes in a terminal, and this is not one, so nothing was connected. Without --writes the tools that only read can be used at once, and the person can allow others later')
   const s: Server = { ...(startSeconds !== undefined ? { startSeconds } : {}), ...(env ? { env } : {}) }
   if (url) {
     if (!/^https?:\/\//.test(url)) throw new Error('--url must begin with https:// or http://')
-    Object.assign(s, { url, headers: header ?? {} })
+    Object.assign(s, { url, headers: header ?? {}, ...(oauth ? { oauth: true } : {}) })
   } else if (words?.length) {
     Object.assign(s, { command: words, cwd: resolve(homedir(), cwd ?? '.') })
   } else {
@@ -83,8 +87,12 @@ export async function connect({ name, folder: at, url, header, env, cwd, writes,
     Object.assign(s, { app: folder, command: [liquid(), '--app', folder, 'mcp'], cwd: homedir() })
   }
   let tools: Tool[]
-  try { tools = await ask(name, s) } catch (e) {
+  try {
+    if (s.url && s.oauth) await authorizeOAuth(name, expand(s.url), { headers: filled(s.headers ?? {}) })
+    tools = await ask(name, s)
+  } catch (e) {
     await hangUp(name)
+    if (s.oauth) await deleteTokens(name).catch(() => {})
     throw new Error(`${name} was not connected: ${(e as Error).message}`)
   }
   await servers.set(name, s)
@@ -107,8 +115,21 @@ export async function disconnect({ name }: { name: string }) {
   await servers.remove(name)
   await known.remove(name)
   await call('policy.forget', { server: name })
-  await hangUp(name)
+  try { await hangUp(name) } finally { await deleteTokens(name) }
   return `Disconnected ${name}.`
+}
+
+/** Signs in through the browser to an HTTP server connected with --oauth, or signs in again after the old sign-in ended. */
+export async function login({ name }: { name: string }) {
+  const s = await servers.get(name)
+  if (!s) throw new Error(await noServer(name))
+  if (!s.url) throw new Error(`${name} is not an HTTP server`)
+  if (!s.oauth) throw new Error(`${name} was not connected with --oauth. Reconnect it with --oauth to sign in through the browser`)
+  const old = sites.get(name)
+  sites.delete(name)
+  if (old) await old.http.close().catch(() => {})
+  await authorizeOAuth(name, expand(s.url), { headers: filled(s.headers ?? {}) })
+  return `Signed in to ${name}.`
 }
 
 /** The connected servers and apps, and what scripts may use of them. */
@@ -167,9 +188,52 @@ export async function use({ server, tool, args }: { server: string, tool: string
   return valueOf(await send(server, s, 'tools/call', { name: t.name, arguments: args }), !!s.app)
 }
 
-// ---- lists of tools
+// ---- lists of tools, resources and prompts
 
-const brief = (tools: Tool[]) => tools.map((t) => ({ name: t.id, as: t.as, reads: t.annotations?.readOnlyHint === true }))
+const brief = (tools: Tool[]) => tools.map((t) => ({
+  name: t.id, as: t.as,
+  reads: t.annotations?.readOnlyHint === true,
+  destructive: t.annotations?.destructiveHint === true,
+  idempotent: t.annotations?.idempotentHint === true,
+}))
+
+/** The resources an MCP server offers. */
+export async function resources({ server }: { server: string }) {
+  const s = await connected(server)
+  const all: any[] = []
+  let cursor: string | undefined
+  do {
+    const r = await send(server, s, 'resources/list', cursor ? { cursor } : {}, startTime(s))
+    all.push(...(r?.resources ?? []))
+    cursor = r?.nextCursor
+  } while (cursor)
+  return all
+}
+
+/** Reads one resource of an MCP server. */
+export async function readResource({ server, uri }: { server: string, uri: string }) {
+  const s = await connected(server)
+  return send(server, s, 'resources/read', { uri }, startTime(s))
+}
+
+/** The prompts an MCP server offers. */
+export async function prompts({ server }: { server: string }) {
+  const s = await connected(server)
+  const all: any[] = []
+  let cursor: string | undefined
+  do {
+    const r = await send(server, s, 'prompts/list', cursor ? { cursor } : {}, startTime(s))
+    all.push(...(r?.prompts ?? []))
+    cursor = r?.nextCursor
+  } while (cursor)
+  return all
+}
+
+/** Gets one prompt of an MCP server, with its arguments. */
+export async function getPrompt({ server, name, args }: { server: string, name: string, args?: Record<string, unknown> }) {
+  const s = await connected(server)
+  return send(server, s, 'prompts/get', { name, ...(args ? { arguments: args } : {}) }, startTime(s))
+}
 
 async function fresh(name: string, s: Server, now = false): Promise<Tool[]> {
   const have = lists.get(name)
@@ -209,8 +273,17 @@ const HELLO = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { n
 async function send(name: string, s: Server, method: string, params: object, seconds?: number): Promise<any> {
   if (s.url) {
     const headers = filled(s.headers ?? {})
-    const of = JSON.stringify([s.url, headers])
-    if (sites.get(name)?.of !== of) sites.set(name, { of, http: new Http(expand(s.url), headers, HELLO) })
+    const of = JSON.stringify([s.url, headers, !!s.oauth])
+    if (sites.get(name)?.of !== of) {
+      const auth = s.oauth ? {
+        getToken: () => getValidToken(name).catch(() => undefined),
+        onUnauthorized: async () => {
+          const token = await refreshOAuthToken(name).catch(() => undefined)
+          if (!token) throw new Error(`the sign-in for ${name} is missing or has expired. Sign in again: ${command()} login ${name}`)
+        },
+      } : undefined
+      sites.set(name, { of, http: new Http(expand(s.url), headers, HELLO, auth) })
+    }
     return answer(await sites.get(name)!.http.request(method, params, seconds, stopped()))
   }
   for (const again of [true, false]) {
@@ -231,7 +304,9 @@ function answer(a: any): any {
 }
 async function hangUp(name: string): Promise<void> {
   lists.delete(name)
+  const site = sites.get(name)
   sites.delete(name)
+  if (site) await site.http.close().catch(() => {})
   await call('pipes.close', { name })
 }
 
@@ -243,6 +318,12 @@ function expand(text: string): string {
     if (v === undefined) throw new Error(`\${${name}} is not set. Put ${name}=... in ${join(appDir(), 'plugins/servers/.env')}, then: ${command()} load -m "a key"`)
     return v
   })
+}
+
+async function connected(name: string): Promise<Server> {
+  const s = await servers.get(name)
+  if (!s) throw new Error(await noServer(name))
+  return s
 }
 
 async function noServer(name: string): Promise<string> {

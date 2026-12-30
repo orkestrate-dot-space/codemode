@@ -1,27 +1,59 @@
 /** An MCP server over HTTP ("streamable HTTP"): each request is a POST, answered with JSON or with a stream of events. */
+export interface HttpAuth {
+  /** Gives the bearer token for a request, or nothing for a server that needs no key. */
+  getToken?: () => Promise<string | undefined> | string | undefined
+  /** Called once when the server answers 401, so that the token can be refreshed before one more try. */
+  onUnauthorized?: () => Promise<unknown> | unknown
+}
+
 export class Http {
   private session?: string
   private version?: string
   private greeted?: Promise<void>
   private next = 0
-  constructor(private url: string, private headers: Record<string, string>, private hello: object) {}
+  constructor(private url: string, private headers: Record<string, string>, private hello: object, private auth: HttpAuth = {}) {}
 
   async request(method: string, params: object, seconds: number | undefined, signal: AbortSignal): Promise<any> {
     const limit = seconds !== undefined && seconds * 1000 < 2 ** 31 ? AbortSignal.any([signal, AbortSignal.timeout(seconds * 1000)]) : signal
+    let id = 0
     try {
       for (const again of [true, false]) {
         await (this.greeted ??= this.greet().catch((e) => { this.greeted = undefined; throw e }))
-        const a = await this.post({ id: ++this.next, method, params }, limit)
+        id = ++this.next
+        const a = await this.post({ id, method, params }, limit)
         if (a !== 'gone') return a
         if (!again) throw new Error('the server forgets its sessions at once')
         this.greeted = undefined      // the server has ended the session, and did not do what was asked
       }
     } catch (e) {
-      if (signal.aborted) throw signal.reason
+      if (signal.aborted) {
+        if (id) this.cancel(id, signal.reason)
+        throw signal.reason
+      }
       if (limit.aborted) throw new Error(`no answer within ${seconds} s`)
       throw e
     }
   }
+
+  /** Ends the session, if there is one. Errors, 404 and 405 are ignored. */
+  async close(): Promise<void> {
+    const session = this.session
+    if (!session) return
+    this.session = undefined
+    try {
+      const headers = await this.headersFor(await this.token(2_000))
+      const r = await fetch(this.url, {
+        method: 'DELETE', redirect: 'manual', signal: AbortSignal.timeout(5_000), timeout: false,
+        headers: {
+          ...headers,
+          'mcp-session-id': session,
+          ...(this.version ? { 'mcp-protocol-version': this.version } : {}),
+        },
+      } as RequestInit)
+      await r.body?.cancel().catch(() => {})
+    } catch { /* best effort */ }
+  }
+
   private async greet(): Promise<void> {
     this.session = this.version = undefined
     const limit = AbortSignal.timeout(60_000)
@@ -31,24 +63,91 @@ export class Http {
     this.version = a.result.protocolVersion
     await this.post({ method: 'notifications/initialized' }, limit)
   }
-  private async post(message: { id?: number, method: string, params?: object }, signal: AbortSignal): Promise<any> {
-    const r = await fetch(this.url, {
+
+  private async token(waitMs?: number): Promise<string | undefined> {
+    if (!this.auth.getToken) return undefined
+    const asked = Promise.resolve().then(() => this.auth.getToken!())
+    if (waitMs === undefined) return asked
+    asked.catch(() => {})
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        asked,
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), waitMs) }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  private async headersFor(bearer?: string): Promise<Record<string, string>> {
+    const headers = { ...this.headers }
+    if (bearer) {
+      for (const key of Object.keys(headers)) if (key.toLowerCase() === 'authorization') delete headers[key]
+      headers.Authorization = `Bearer ${bearer}`
+    }
+    return headers
+  }
+
+  private async fetchPost(message: { id?: number, method: string, params?: object }, signal: AbortSignal): Promise<Response> {
+    const headers = await this.headersFor(await this.token())
+    return fetch(this.url, {
       method: 'POST', signal, redirect: 'manual', body: JSON.stringify({ jsonrpc: '2.0', ...message }),
       timeout: false,      // Bun would end it after five minutes
       headers: {
-        ...this.headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+        ...headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
         ...(this.session ? { 'mcp-session-id': this.session } : {}), ...(this.version ? { 'mcp-protocol-version': this.version } : {}),
       },
     } as RequestInit)
+  }
+
+  private async post(message: { id?: number, method: string, params?: object }, signal: AbortSignal): Promise<any> {
+    let r: Response
+    for (let tried = false; ; tried = true) {
+      r = await this.fetchPost(message, signal)
+      if (r.status === 401 && !tried && this.auth.onUnauthorized) {
+        await r.body?.cancel().catch(() => {})
+        await this.auth.onUnauthorized()
+        continue
+      }
+      break
+    }
     if (r.status === 404) { await r.body?.cancel(); return 'gone' }
-    if (r.status === 401 || r.status === 403) { await r.body?.cancel(); throw new Error(`it refuses the key, or needs one (${r.status}). Give one with --header Authorization='Bearer \${NAME}'. Signing in through the browser does not work yet`) }
+    if (r.status === 401 || r.status === 403) {
+      await r.body?.cancel()
+      throw new Error(`it refuses the key, or needs one (${r.status}). Give one with --header Authorization='Bearer \${NAME}', or connect with --oauth to sign in through the browser`)
+    }
     if (r.status >= 300 && r.status < 400) { await r.body?.cancel(); throw new Error(`it has moved to ${r.headers.get('location')}. Connect that address instead`) }
     if (!r.ok) throw new Error(`it answered ${r.status}: ${(await r.text()).slice(0, 300)}`)
-    this.session ??= r.headers.get('mcp-session-id') ?? undefined
+    const rotated = r.headers.get('mcp-session-id')
+    if (rotated) this.session = rotated
     if (message.id === undefined) { await r.body?.cancel(); return }
     if (!r.headers.get('content-type')?.includes('text/event-stream')) return r.json()
     for await (const m of events(r.body!)) if (m.id === message.id && !m.method) return m
     throw new Error('the connection ended before the answer came. What was asked may have been done')
+  }
+
+  /** Tells the server that an in-flight request will not be waited for. Best effort, with its own 5 s limit. */
+  private cancel(requestId: number, reason: unknown): void {
+    const why = reason instanceof Error ? reason.message
+      : typeof reason === 'string' ? reason
+      : reason === undefined || reason === null ? 'cancelled' : String(reason)
+    void this.notify({ method: 'notifications/cancelled', params: { requestId, reason: why } })
+  }
+
+  private async notify(message: { method: string, params?: object }): Promise<void> {
+    try {
+      const headers = await this.headersFor(await this.token(2_000))
+      const r = await fetch(this.url, {
+        method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(5_000), timeout: false,
+        body: JSON.stringify({ jsonrpc: '2.0', ...message }),
+        headers: {
+          ...headers, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          ...(this.session ? { 'mcp-session-id': this.session } : {}), ...(this.version ? { 'mcp-protocol-version': this.version } : {}),
+        },
+      } as RequestInit)
+      await r.body?.cancel().catch(() => {})
+    } catch { /* best effort */ }
   }
 }
 
@@ -56,13 +155,49 @@ async function* events(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
   const text = new TextDecoder()
   let rest = ''
   let data: string[] = []
+  let event = ''
+  let id: string | undefined
+
+  const flush = (): any | undefined => {
+    if (!data.length) { event = ''; id = undefined; return }
+    const all = data.join('\n')
+    const kind = event
+    data = []
+    event = ''
+    id = undefined
+    if (kind && kind !== 'message') return
+    try { return JSON.parse(all) } catch { return /* not a message */ }
+  }
+
+  const handle = (raw: string): any | undefined => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+    if (line === '') return flush()
+    if (line.startsWith(':')) return
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'data') { data.push(value); return }
+    if (field === 'event') { event = value; return }
+    if (field === 'id') { id = value; return }
+    // retry and unknown fields are ignored
+  }
+
   for await (const bytes of body as any) {
     const lines = (rest + text.decode(bytes, { stream: true })).split('\n')
     rest = lines.pop()!
     for (const raw of lines) {
-      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
-      if (line.startsWith('data:')) { data.push(line.slice(5).replace(/^ /, '')); continue }
-      if (line === '' && data.length) { const all = data.join('\n'); data = []; try { yield JSON.parse(all) } catch { /* not a message */ } }
+      const m = handle(raw)
+      if (m !== undefined) yield m
     }
   }
+  const tail = rest + text.decode()
+  if (tail) {
+    for (const raw of tail.split('\n')) {
+      const m = handle(raw)
+      if (m !== undefined) yield m
+    }
+  }
+  const last = flush()
+  if (last !== undefined) yield last
 }
