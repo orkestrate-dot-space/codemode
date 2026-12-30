@@ -6,12 +6,53 @@ export interface HttpAuth {
   onUnauthorized?: () => Promise<unknown> | unknown
 }
 
+export interface HttpSession { session?: string, version?: string }
+
 export class Http {
   private session?: string
   private version?: string
   private greeted?: Promise<void>
   private next = 0
-  constructor(private url: string, private headers: Record<string, string>, private hello: object, private auth: HttpAuth = {}) {}
+  private notify?: (s: HttpSession) => void
+
+  constructor(
+    private url: string,
+    private headers: Record<string, string>,
+    private hello: object,
+    private auth: HttpAuth = {},
+    initial?: HttpSession | { initial?: HttpSession, onSession?: (s: HttpSession) => void },
+    onSession?: (s: HttpSession) => void,
+  ) {
+    let start: HttpSession | undefined
+    if (initial && ('initial' in initial || 'onSession' in initial)) {
+      const options = initial as { initial?: HttpSession, onSession?: (s: HttpSession) => void }
+      start = options.initial
+      this.notify = onSession ?? options.onSession
+    } else {
+      start = initial as HttpSession | undefined
+      this.notify = onSession
+    }
+    if (start?.session !== undefined) {
+      this.session = start.session
+      this.version = start.version
+      this.greeted = Promise.resolve()
+    }
+  }
+
+  private changed(): void {
+    try {
+      this.notify?.({
+        ...(this.session !== undefined ? { session: this.session } : {}),
+        ...(this.version !== undefined ? { version: this.version } : {}),
+      })
+    } catch { /* a failing listener must not break the request */ }
+  }
+
+  private setSession(session: string | undefined): void {
+    if (this.session === session) return
+    this.session = session
+    this.changed()
+  }
 
   async request(method: string, params: object, seconds: number | undefined, signal: AbortSignal): Promise<any> {
     const limit = seconds !== undefined && seconds * 1000 < 2 ** 31 ? AbortSignal.any([signal, AbortSignal.timeout(seconds * 1000)]) : signal
@@ -38,8 +79,13 @@ export class Http {
   /** Ends the session, if there is one. Errors, 404 and 405 are ignored. */
   async close(): Promise<void> {
     const session = this.session
-    if (!session) return
+    const version = this.version
+    const had = session !== undefined || version !== undefined
     this.session = undefined
+    this.version = undefined
+    this.greeted = undefined
+    if (had) this.changed()
+    if (!session) return
     try {
       const headers = await this.headersFor(await this.token(2_000))
       const r = await fetch(this.url, {
@@ -47,7 +93,7 @@ export class Http {
         headers: {
           ...headers,
           'mcp-session-id': session,
-          ...(this.version ? { 'mcp-protocol-version': this.version } : {}),
+          ...(version ? { 'mcp-protocol-version': version } : {}),
         },
       } as RequestInit)
       await r.body?.cancel().catch(() => {})
@@ -55,12 +101,15 @@ export class Http {
   }
 
   private async greet(): Promise<void> {
+    const had = this.session !== undefined || this.version !== undefined
     this.session = this.version = undefined
+    if (had) this.changed()
     const limit = AbortSignal.timeout(60_000)
     const a = await this.post({ id: ++this.next, method: 'initialize', params: this.hello }, limit)
     if (a === 'gone') throw new Error('there is no MCP server at this address (404)')
     if (a.error) throw new Error(`it refused the connection: ${a.error.message}`)
     this.version = a.result.protocolVersion
+    this.changed()
     await this.post({ method: 'notifications/initialized' }, limit)
   }
 
@@ -120,7 +169,7 @@ export class Http {
     if (r.status >= 300 && r.status < 400) { await r.body?.cancel(); throw new Error(`it has moved to ${r.headers.get('location')}. Connect that address instead`) }
     if (!r.ok) throw new Error(`it answered ${r.status}: ${(await r.text()).slice(0, 300)}`)
     const rotated = r.headers.get('mcp-session-id')
-    if (rotated) this.session = rotated
+    if (rotated) this.setSession(rotated)
     if (message.id === undefined) { await r.body?.cancel(); return }
     if (!r.headers.get('content-type')?.includes('text/event-stream')) return r.json()
     for await (const m of events(r.body!)) if (m.id === message.id && !m.method) return m
