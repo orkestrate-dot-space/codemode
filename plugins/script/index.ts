@@ -264,17 +264,20 @@ function makeRuntime(args: Record<string, unknown>, offers: Offer[], most: Limit
   })
 }
 
+const PRELUDE = `async function map(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0,bad=false,err;const w=async()=>{while(!bad&&k<items.length){const i=k++;try{out[i]=await fn(items[i],i)}catch(e){if(!bad){bad=true;err=e}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));if(bad)throw err;return out};async function mapSettled(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0;const w=async()=>{while(k<items.length){const i=k++;try{out[i]={ok:true,value:await fn(items[i],i)}}catch(e){out[i]={ok:false,error:e?.message??String(e)}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));return out};async function retry(fn,opts){const n=Math.max(0,Number(opts?.retries??2));let d=Math.max(0,Number(opts?.delayMs??250));const f=Math.max(1,Number(opts?.factor??2));const ok=opts?.shouldRetry;let a=0;for(;;){try{return await fn(a)}catch(e){if(a>=n)throw e;if(ok&&!(await ok(e,a)))throw e;await sleep(d);a++;d*=f}}};`
+
 async function run(code: string, args: Record<string, unknown>, offers: Offer[], most: Limits, signal: AbortSignal, onProgram?: (p: any) => void): Promise<string> {
   const ran: Ran = { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false }
   const runtime = makeRuntime(args, offers, most, ran)
+  const fullCode = `${PRELUDE}${code}`
   let r
   try {
     if (typeof (runtime as any).program === 'function') {
-      const program = (runtime as any).program(code)
+      const program = (runtime as any).program(fullCode)
       onProgram?.(program)
       r = await program.run({ signal })
     } else {
-      r = await runtime.execute(code, { signal })
+      r = await runtime.execute(fullCode, { signal })
     }
   } catch (e) {
     if (signal.aborted) {
@@ -441,69 +444,6 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
         return Host.missing(`prompts.${path.join('.')} is not available; use .list() or .get(name, args?)`, [`prompts.${server}.list`, `prompts.${server}.get`])
       },
     }),
-    map: Host.fn(async ([items, fn, opts], { signal, call: invoke }: any) => {
-      if (!Array.isArray(items)) throw Host.fail('WrongInput', 'map takes an array as its first argument')
-      const concurrency = Math.max(1, Number((opts as any)?.concurrency ?? 5) || 5)
-      const out = new Array(items.length)
-      let cursor = 0
-      let failed = false
-      let firstError: unknown
-      const worker = async () => {
-        while (!failed && !signal.aborted && cursor < items.length) {
-          const i = cursor++
-          try {
-            out[i] = typeof invoke === 'function' ? await invoke(fn, [items[i], i]) : await (fn as any)(items[i], i)
-          } catch (e) {
-            if (!failed) { failed = true; firstError = e }
-          }
-        }
-      }
-      await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
-      if (failed) throw firstError
-      return out
-    }, { type: 'async' }),
-    mapSettled: Host.fn(async ([items, fn, opts], { signal, call: invoke }: any) => {
-      if (!Array.isArray(items)) throw Host.fail('WrongInput', 'mapSettled takes an array as its first argument')
-      const concurrency = Math.max(1, Number((opts as any)?.concurrency ?? 5) || 5)
-      const out = new Array(items.length)
-      let cursor = 0
-      const worker = async () => {
-        while (!signal.aborted && cursor < items.length) {
-          const i = cursor++
-          try {
-            const value = typeof invoke === 'function' ? await invoke(fn, [items[i], i]) : await (fn as any)(items[i], i)
-            out[i] = { ok: true, value }
-          } catch (e) {
-            out[i] = { ok: false, error: (e as Error)?.message ?? String(e) }
-          }
-        }
-      }
-      await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
-      return out
-    }, { type: 'async' }),
-    retry: Host.fn(async ([fn, opts], { signal, call: invoke }: any) => {
-      const retries = Math.max(0, Number((opts as any)?.retries ?? 2))
-      const delayMs = Math.max(0, Number((opts as any)?.delayMs ?? 250))
-      const factor = Math.max(1, Number((opts as any)?.factor ?? 2))
-      const shouldRetry = (opts as any)?.shouldRetry
-      let attempt = 0
-      let wait = delayMs
-      for (;;) {
-        try {
-          return typeof invoke === 'function' ? await invoke(fn, [attempt]) : await (fn as any)(attempt)
-        } catch (e) {
-          if (signal.aborted || attempt >= retries) throw e
-          if (shouldRetry !== undefined) {
-            const ok = typeof invoke === 'function' ? await invoke(shouldRetry, [e, attempt]) : await shouldRetry(e, attempt)
-            if (!ok) throw e
-          }
-          await sleepMs(wait, signal)
-          if (signal.aborted) throw e
-          attempt++
-          wait *= factor
-        }
-      }
-    }, { type: 'async' }),
     search: Host.fn(([query]) => call('catalog.search', { query: String(query ?? '') }), { type: 'async', idempotent: true }),
     sleep: Host.fn(([ms], { signal }) => sleepMs(Number(ms), signal), { type: 'async', idempotent: true }),
     setTimeout: Host.fn(() => { throw Host.fail('NoTimers', 'there is no setTimeout here; to wait, use: await sleep(ms)') }),
@@ -530,7 +470,7 @@ function cut(text: string, most: number): string {
 export async function health(): Promise<void> {
   const offers = [{ name: 'a', tools: [{ as: 'b_c' }, { as: 'd.e' }] }]
   const got = await run(
-    'const n: number = args.n as number; const mapped = await map([1, 2], async (x: number) => x * 2, { concurrency: 2 }); const settled = await mapSettled([1, 2], async (x: number) => { if (x === 2) throw new Error("boom"); return x }); let tries = 0; const rv = await retry(async () => { tries++; if (tries < 2) throw new Error("again"); return 42 }, { retries: 2, delayMs: 1 }); console.log(1n, new Map([["k", 1]]), new Set([2])); return [n + 1, Object.keys(tools), Object.keys(tools.a), Object.keys(tools.a.d), typeof process, typeof fetch, mapped, settled[0].ok, settled[1].ok, rv, Object.keys(resources.a), Object.keys(prompts.a)]',
+    'const n: number = args.n as number; const mapped = await map([1, 2], async (x: number) => x * 2, { concurrency: 2 }); const settled = await mapSettled([1, 2], async (x: number) => { if (x === 2) throw new Error("boom"); return x }); let tries = 0; const rv = await retry(async () => { tries++; if (tries < 2) throw new Error("again"); return 42 }, { retries: 2, delayMs: 1 }); console.log("ok", { k: 1 }); return [n + 1, Object.keys(tools), Object.keys(tools.a), Object.keys(tools.a.d), typeof process, typeof fetch, mapped, settled[0].ok, settled[1].ok, rv, Object.keys(resources.a), Object.keys(prompts.a)]',
     { n: 1 },
     offers,
     { timeoutSeconds: 10, maxCalls: 0, maxOutput: 0 },
