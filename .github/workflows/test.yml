@@ -1,0 +1,34 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Get Liquid
+        run: |
+          curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: bun test
+      - name: Install it as people do
+        run: |
+          git switch -C main
+          liquid install "$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          codemode connect fake -- bun "$GITHUB_WORKSPACE/tests/fake.ts" crm
+          codemode list | tee list.txt
+          grep -q fake list.txt
+          codemode stop

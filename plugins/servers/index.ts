@@ -1,0 +1,273 @@
+// Which Liquid apps and MCP servers are connected, and how each is reached. A call to one of their tools comes from `policy`.
+// Local servers are processes that `pipes` holds, so this plugin can change while they run.
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { appDir, call, callerInstance, state, stopped } from 'liquid'
+import { Http } from './http.ts'
+import { valueOf } from './value.ts'
+
+interface Server { command?: string[], cwd?: string, env?: Record<string, string>, url?: string, headers?: Record<string, string>, /** The folder of a Liquid app. */ app?: string, startSeconds?: number }
+interface Offered { name: string, description?: string, inputSchema?: any, outputSchema?: any, annotations?: { readOnlyHint?: boolean }, _meta?: Record<string, unknown> }
+/** `id` is what is kept of a tool when a person allows it. `as` is how a script writes it: `add`, or `worktree.create` for a tool of the
+ * plugin `worktree` of a Liquid app. */
+interface Tool extends Offered { id: string, as: string }
+interface Listed { tools: Tool[], at: number }
+
+const START_SECONDS = 60      // the first start of a server with npx downloads it; `--start-seconds` says otherwise for one
+const FRESH_MS = 30_000       // how long a list of tools is used without asking the server again
+
+const servers = state<Server>('servers')
+/** What each server offered when it was last asked, so that a script can start without waiting for all of them. */
+const known = state<Tool[]>('known')
+const lists = new Map<string, Listed>()
+const asking = new Map<string, Promise<Tool[]>>()
+const sites = new Map<string, { of: string, http: Http }>()
+
+/** A name as a script writes it: tools.my_server.list_issues for my-server and list-issues. */
+const written = (name: string): string => name.replace(/[^A-Za-z0-9_$]/g, '_').replace(/^(?=\d)/, '_')
+/** Liquid says which plugin a tool is from. The group is left out where it only repeats the name of the app: tools.notes.add. */
+function named(server: string, s: Server, t: Offered): Tool {
+  const whole = s.app ? t._meta?.['liquid/tool'] : undefined
+  if (typeof whole !== 'string' || !whole.includes('.')) return { ...t, id: t.name, as: written(t.name) }
+  const group = written(whole.slice(0, whole.indexOf('.')))
+  const last = written(whole.slice(whole.indexOf('.') + 1))
+  return { ...t, id: whole, as: group === server ? last : `${group}.${last}` }
+}
+const command = (): string => quoted(join(appDir(), 'codemode'))
+const quoted = (s: string): string => /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`
+
+/**
+ * Connects a Liquid app, by its name or with --folder; an MCP server on this computer, with its command after --;
+ * or one elsewhere, with --url. Its tools that only read can be used at once. The others are refused until you allow them:
+ * all of them with --writes, or some later with `allow`. Write keys as '${NAME}' and put them in plugins/servers/.env.
+ */
+export async function connect({ name, folder: at, url, header, env, cwd, writes, terminal, startSeconds, command: words }: {
+  /** What scripts call it: letters, digits and _. */
+  name: string
+  /** The folder of a Liquid app. */
+  folder?: string
+  /** The address of an MCP server that is reached over HTTP. */
+  url?: string
+  /** For --url, such as Authorization='Bearer ${LINEAR_TOKEN}'. */
+  header?: Record<string, string>
+  /** Environment variables for the command. */
+  env?: Record<string, string>
+  /** The folder in which the command runs. Your home folder if left out. */
+  cwd?: string
+  /** Also allow the tools that may change something, now and any it gets later. Asks you in the terminal. */
+  writes?: boolean
+  /** The terminal to ask in. The codemode command fills this in. */
+  terminal?: string
+  /** How long it may take to start, 60 if left out. 0 is as long as it takes. */
+  startSeconds?: number
+  /** The command of an MCP server, after --. */
+  command?: string[]
+}) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`"${name}" cannot be a name in a script. Use letters, digits and _, such as ${written(name || 'files')}`)
+  if (await servers.get(name)) throw new Error(`there is a server ${name} already. To replace it, first: ${command()} disconnect ${name}`)
+  if ([at, url, words?.length].filter(Boolean).length > 1) throw new Error('give one of --folder, --url and a command after --')
+  if (writes && !(terminal && await call('policy.askable', { terminal }))) throw new Error('--writes takes a person who types yes in a terminal, and this is not one, so nothing was connected. Without --writes the tools that only read can be used at once, and the person can allow others later')
+  const s: Server = { ...(startSeconds !== undefined ? { startSeconds } : {}), ...(env ? { env } : {}) }
+  if (url) {
+    if (!/^https?:\/\//.test(url)) throw new Error('--url must begin with https:// or http://')
+    Object.assign(s, { url, headers: header ?? {} })
+  } else if (words?.length) {
+    Object.assign(s, { command: words, cwd: resolve(homedir(), cwd ?? '.') })
+  } else {
+    const folder = at ? resolve(homedir(), at) : appNamed(name)
+    const about = join(folder, 'liquid.json')
+    if (!existsSync(about)) throw new Error(`${folder} is not a Liquid app: it has no liquid.json`)
+    if (realpathSync(folder) === realpathSync(appDir())) throw new Error('that is this codemode itself')
+    Object.assign(s, { app: folder, command: [liquid(), '--app', folder, 'mcp'], cwd: homedir() })
+  }
+  let tools: Tool[]
+  try { tools = await ask(name, s) } catch (e) {
+    await hangUp(name)
+    throw new Error(`${name} was not connected: ${(e as Error).message}`)
+  }
+  await servers.set(name, s)
+  await keep(name, tools)
+  let refused = ''
+  if (writes) await call('policy.allow', { server: name, terminal }, { signal: stopped() }).catch((e) => { refused = (e as Error).message })
+  const blocked = (await call('policy.judge', { server: name, tools: brief(tools) })).filter((t: any) => t.blocked).map((t: any) => t.as)
+  const plain = [...Object.entries(s.env ?? {}), ...Object.entries(s.headers ?? {})].filter(([, v]) => !v.includes('${')).map(([k]) => k)
+  return [
+    `Connected ${name}: ${tools.length} tool${tools.length === 1 ? '' : 's'}, ${tools.length - blocked.length} of them ready to use.`,
+    ...(refused ? [`--writes had no effect: ${refused}.`] : []),
+    ...(blocked.length ? [`${blocked.length} may change something, or do not say that they only read, and are refused until you allow them:\n  ${blocked.join(', ')}\nTo allow some:  ${command()} allow ${name} ${quoted(blocked[0])}\nTo allow all:   ${command()} allow ${name}`] : []),
+    ...(plain.length ? [`${plain.join(', ')}: saved as you typed it. To keep a key out of codemode's data, write '\${NAME}' instead and put NAME=... in ${join(appDir(), 'plugins/servers/.env')}`] : []),
+  ].join('\n')
+}
+
+/** Disconnects a server or app, and forgets what was allowed for it. */
+export async function disconnect({ name }: { name: string }) {
+  if (!await servers.get(name)) throw new Error(await noServer(name))
+  await servers.remove(name)
+  await known.remove(name)
+  await call('policy.forget', { server: name })
+  await hangUp(name)
+  return `Disconnected ${name}.`
+}
+
+/** The connected servers and apps, and what scripts may use of them. */
+export async function list() {
+  const all = await servers.all()
+  if (!all.length) return `Nothing is connected yet.\n  a Liquid app:   ${command()} connect NAME          (\`apps\` lists them)\n  an MCP server:  ${command()} connect NAME -- COMMAND...\n  over HTTP:      ${command()} connect NAME --url https://...`
+  return (await Promise.all(all.map(async ({ key: name, value: s }) => {
+    const what = s.url ?? (s.app ? `the Liquid app in ${s.app}` : s.command!.map(quoted).join(' '))
+    try {
+      const judged = await call('policy.judge', { server: name, tools: brief(await fresh(name, s, true)) })
+      const blocked = judged.filter((t: any) => t.blocked).length
+      return `${name}  ${judged.length - blocked} tools ready${blocked ? `, ${blocked} refused until allowed` : ''}\n    ${what}`
+    } catch (e) { return `${name}  cannot be reached: ${(e as Error).message}\n    ${what}` }
+  }))).join('\n')
+}
+
+/** The Liquid apps on this computer that are not connected. */
+export async function apps() {
+  const taken = new Set((await servers.all()).map((s) => s.value.app))
+  const mine = realpathSync(appDir())
+  const left = installed().filter((a) => !taken.has(a.folder) && existsSync(a.folder) && realpathSync(a.folder) !== mine)
+  return left.length ? `${left.map((a) => `${a.name}  ${a.folder}`).join('\n')}\n\nTo connect one: ${command()} connect NAME, or with a name of your choice: connect NAME --folder FOLDER` : 'There are no other Liquid apps.'
+}
+
+/** For the other plugins: what each server offered when it was last asked, or offers now when `now` is given. */
+export async function offers({ now, server }: { now?: boolean, server?: string }) {
+  const all = (await servers.all()).filter((s) => !server || s.key === server)
+  if (server && !all.length) throw new Error(await noServer(server))
+  const last = new Map((await known.all()).map((k) => [k.key, k.value]))
+  return Promise.all(all.map(async ({ key: name, value: s }) => {
+    const about = s.app ? purpose(s.app) : undefined
+    if (!now) return { name, about, tools: last.get(name) ?? [] }
+    try { return { name, about, tools: await fresh(name, s) } } catch (e) { return { name, about, tools: last.get(name) ?? [], why: (e as Error).message } }
+  }))
+}
+
+/** For `policy`: the tool that a script or a person means. */
+export async function find({ server, tool }: { server: string, tool: string }) {
+  const s = await servers.get(server)
+  if (!s) throw new Error(await noServer(server))
+  const named = (all: Tool[]): Tool | undefined => all.find((t) => t.id === tool) ?? all.find((t) => t.as === tool)
+  const t = named(await fresh(server, s)) ?? named(await fresh(server, s, true))
+  if (t) return brief([t])[0]
+  const all = lists.get(server)!.tools.map((t) => t.as)
+  const near = all.filter((a) => a.endsWith(`.${tool}`))
+  throw new Error(`${server} has no tool ${tool}.${near.length ? ` Did you mean ${near.join(' or ')}?` : ''} It has ${all.slice(0, 40).join(', ') || 'none'}${all.length > 40 ? ` and ${all.length - 40} more; search finds them` : ''}`)
+}
+
+/** For `policy`, which decides whether it may run: calls a tool by its id. */
+export async function use({ server, tool, args }: { server: string, tool: string, args: Record<string, unknown> }) {
+  if (!callerInstance()?.startsWith('policy#')) throw new Error(`only policy may call this. In a script it is tools.${server}.TOOL(input): ${command()} exec`)
+  const s = await servers.get(server)
+  if (!s) throw new Error(await noServer(server))
+  const t = (await fresh(server, s)).find((t) => t.id === tool)
+  if (!t) throw new Error(`${server} no longer has the tool ${tool}`)
+  return valueOf(await send(server, s, 'tools/call', { name: t.name, arguments: args }), !!s.app)
+}
+
+// ---- lists of tools
+
+const brief = (tools: Tool[]) => tools.map((t) => ({ name: t.id, as: t.as, reads: t.annotations?.readOnlyHint === true }))
+
+async function fresh(name: string, s: Server, now = false): Promise<Tool[]> {
+  const have = lists.get(name)
+  if (!now && have && Date.now() - have.at < FRESH_MS) return have.tools
+  const tools = await ask(name, s)
+  if (await servers.get(name)) await keep(name, tools)      // it may have been disconnected meanwhile
+  return tools
+}
+async function keep(name: string, tools: Tool[]): Promise<void> {
+  lists.set(name, { tools, at: Date.now() })
+  if (JSON.stringify(await known.get(name)) !== JSON.stringify(tools)) await known.set(name, tools)
+}
+/** Asks a server for its tools, once for everyone who wants to know at the same moment. */
+function ask(name: string, s: Server): Promise<Tool[]> {
+  const there = asking.get(name)
+  if (there) return there
+  const asked = (async () => {
+    const tools: Tool[] = []
+    let cursor: string | undefined
+    do {
+      const r = await send(name, s, 'tools/list', cursor ? { cursor } : {}, startTime(s))
+      tools.push(...(r.tools ?? []).map((t: Offered) => named(name, s, t)))
+      cursor = r.nextCursor
+    } while (cursor)
+    return tools
+  })().finally(() => asking.delete(name))
+  asking.set(name, asked)
+  return asked
+}
+
+// ---- reaching a server
+
+const startTime = (s: Server): number => s.startSeconds === 0 ? 1e9 : s.startSeconds ?? START_SECONDS
+const HELLO = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
+
+/** Sends a request and gives its result. Without `seconds` it waits as long as the caller does. */
+async function send(name: string, s: Server, method: string, params: object, seconds?: number): Promise<any> {
+  if (s.url) {
+    const headers = filled(s.headers ?? {})
+    const of = JSON.stringify([s.url, headers])
+    if (sites.get(name)?.of !== of) sites.set(name, { of, http: new Http(expand(s.url), headers, HELLO) })
+    return answer(await sites.get(name)!.http.request(method, params, seconds, stopped()))
+  }
+  for (const again of [true, false]) {
+    await call('pipes.open', {
+      name, command: s.command!.map(expand), cwd: s.cwd, env: filled(s.env ?? {}),
+      first: [{ method: 'initialize', params: HELLO, seconds: startTime(s) }, { method: 'notifications/initialized' }],
+    })
+    const a = await call('pipes.ask', { name, method, params, ...(seconds !== undefined ? { seconds } : {}), cancel: 'notifications/cancelled' }, { signal: stopped() })
+    if (a.late) throw new Error(a.late.why)
+    if (!a.gone) return answer(a)
+    if (a.gone.sent) throw new Error(`the server stopped before it answered (${a.gone.why}). What was asked may have been done. It is started again at the next call`)
+    if (!again) throw new Error(`the server stops as soon as it is started: ${a.gone.why}`)
+  }
+}
+function answer(a: any): any {
+  if (a.error) throw new Error(a.error.message ?? JSON.stringify(a.error))
+  return a.result ?? {}
+}
+async function hangUp(name: string): Promise<void> {
+  lists.delete(name)
+  sites.delete(name)
+  await call('pipes.close', { name })
+}
+
+const filled = (all: Record<string, string>): Record<string, string> => Object.fromEntries(Object.entries(all).map(([k, v]) => [k, expand(v)]))
+/** Puts the value of a setting where `${NAME}` stands. */
+function expand(text: string): string {
+  return text.replace(/\$\{(\w+)\}/g, (_, name: string) => {
+    const v = process.env[name]
+    if (v === undefined) throw new Error(`\${${name}} is not set. Put ${name}=... in ${join(appDir(), 'plugins/servers/.env')}, then: ${command()} load -m "a key"`)
+    return v
+  })
+}
+
+async function noServer(name: string): Promise<string> {
+  const all = (await servers.all()).map((s) => s.key)
+  return `there is no server ${name}. ${all.length ? `Connected: ${all.join(', ')}` : `Nothing is connected yet; see ${command()} list`}`
+}
+
+// ---- Liquid apps
+
+const liquid = (): string => process.env.LIQUID ?? Bun.which('liquid') ?? join(homedir(), '.local/bin/liquid')
+/** What `liquid list` tells of. */
+function installed(): { name: string, folder: string }[] {
+  const out = execFileSync(liquid(), ['list'], { encoding: 'utf8', cwd: homedir() })
+  return out.split('\n').flatMap((l) => { const m = /^(.+?)\s+\d+\s+(?:running|stopped)\s+(.+)$/.exec(l); return m ? [{ name: m[1]!, folder: m[2]! }] : [] })
+}
+/** What an app says of itself, in one line. */
+function purpose(folder: string): string | undefined {
+  try {
+    const { description } = JSON.parse(readFileSync(join(folder, 'liquid.json'), 'utf8'))
+    return typeof description === 'string' ? description.split(/(?<=\.)\s|\n/)[0]!.slice(0, 160).replace(/\.$/, '') : undefined
+  } catch { return undefined }
+}
+function appNamed(name: string): string {
+  const all = installed().filter((a) => a.name === name || written(a.name) === name)
+  if (all.length === 1) return all[0]!.folder
+  if (all.length) throw new Error(`there are ${all.length} Liquid apps called ${name}. Say which with --folder:\n${all.map((a) => `  ${a.folder}`).join('\n')}`)
+  throw new Error(`there is no Liquid app called ${name} (${command()} apps lists them). For an MCP server, give its command after --, or --url`)
+}

@@ -1,0 +1,1 @@
+{ "name": "liquid", "type": "module", "exports": { ".": "./index.ts", "./run": "./run.ts" } }

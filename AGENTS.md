@@ -1,94 +1,75 @@
-# Codemode — agent instructions
+# This app runs on Liquid
 
-Standalone `codemode` crate (v0.3.3): a two-tool MCP gateway over
-Clay. Agents `search` for tools, then run a short JavaScript script
-with `execute`; every `tools.call(...)` (and every frozen
-`mcp.<server>.<tool>(...)` proxy call, which is exactly
-`tools.call("<server>/<tool>", ...)`) routes through the `policy`
-slot and the capability-checked `call` effect. Guest scripts run in
-a throwaway QuickJS isolate with zero ambient authority (no fs, net,
-env, `eval`, or timers).
+Agents use this app and change it while it runs, and so can you. Edit it here, then run `./codemode load -m "why"`.
+Saving a file changes nothing until then. If the new version doesn't work, the running one carries on and you are told
+why.
 
-## Structure
+This copy is yours to change. When the app gets in your way or lacks something, change it instead of working around
+it.
 
-- `src/base.rs` — the immutable four-slot base (`discover`,
-  `execute`, `policy`, `shape`) and the authoritative slot schemas.
-  `shape` holds no grants; `policy` is the sole path to a tool.
-- `src/effects.rs` — the 3-effect kernel (`catalog`, `call`,
-  `run_script`), the `ToolRegistry` (empty via `ToolRegistry::new()`,
-  demo tools via `ToolRegistry::with_builtins()` /
-  `with_builtin_tools()`), and the guest `run_script` wrapper.
-- `src/downstream.rs` — lazy stdio MCP client pool; `import` parses
-  `mcpServers` (Claude Code / Cursor) and `mcp` (OpenCode, including
-  the V2 nested `mcp.servers` container) configs, skipping
-  self-references (name or command token `codemode`) and non-stdio
-  entries.
-- `src/state.rs` — `--state-dir` persistence (`stack.json`,
-  `plugins/<name>.json`, `servers.json`, `history.jsonl`) and
-  runtime builders. `build_runtime` = empty registry (real-user
-  default); `build_demo_runtime` = built-in demo tools.
-- `src/dist.rs` — plugin distribution: the embedded starter-plugin
-  index (`index.json` via `include_str!`), `github:` source parsing and
-  `git clone --depth 1` into a temp dir (cleanup afterwards), `plugin install`
-  source resolution (local dir → `github:` → index name; relative
-  index sources resolve against the `--index` file's directory, the
-  CWD, then the build-time repo root for custom indices; the
-  default index and its five starter packages ship in the binary), and `plugin new`
-  scaffolding (exact `base.rs` slot schemas + a passing declared test).
-- `src/main.rs` — CLI with nine top-level commands (`compatibility`, `search`,
-  `execute`, `import`, `servers`, `inspect`, `mcp`, `skill`, `plugin`), where
-  `plugin` groups `list` (`--available` for index starters), `install`,
-  `remove` (alias `rm`), `new`, and `check` (dry-run admission including
-  throwaway activation on a per-process runtime; nothing persisted). `plugin` with no subcommand (or `--help`)
-  prints `PLUGIN_USAGE`. `--state-dir`, `--demo`, and `--index` are
-  recognized anywhere around the subcommand; `--demo` registers the
-  built-in demo tools, otherwise the registry is empty and only
-  imported downstream tools are visible. Public copy says **Plugin**
-  (never the internal term).
-- `src/mcp.rs` — stdio JSON-RPC MCP server exposing `search` +
-  `execute` over the same slots as the CLI. Reload changed Plugins as a complete
-  candidate before tool calls and retain the registry across swaps.
-- `index.json` — the five starter plugins (`name`, `version`, `slot`,
-  `mode`, `capabilities`, `description`, `source` = `plugins/<path>`),
-  embedded in the binary and readable via `--index <path>`.
-- `plugins/` — the five starter plugins (`discover/ts-compact`,
-  `policy/read-only`, `policy/retry-idempotent`,
-  `shape/truncate-8kb`, `lint/no-while-true`).
-- `tests/` — `core.rs` (in-process + CLI/MCP binary), `closed_loop.rs`
-  (five plugins across OS processes via `plugin install`/`remove`),
-  `downstream.rs` (real import flow; runs **without** `--demo` to
-  prove no demo tools leak), `dist.rs` (`plugin list --available`,
-  `plugin new`/`check`/`install`/`remove`/`rm`, rejection, local-git
-  install). `core.rs` / `closed_loop.rs` pass `--demo` to the binary.
+Do not run `./codemode allow` or `connect --writes`, or change `plugins/policy`, to get past a refusal. What scripts may change is
+for the person you work for to decide.
 
-## Invariants
+| To change | Edit |
+|---|---|
+| what a script has besides `tools`, such as a helper | `globals` in `plugins/script/index.ts` |
+| how long a script may run and how much it shows, for every script | `plugins/script/.env`, or the top of `plugins/script/index.ts` |
+| which calls are refused | `may` in `plugins/policy/index.ts` |
+| how the person is asked | `plugins/policy/terminal.ts`; the `codemode` command passes on which terminal it is |
+| how tools are found and ranked | `score` in `plugins/catalog/index.ts` |
+| how a tool is shown | `signature` there, and `plugins/catalog/types.ts` |
+| what `connect` takes, how servers are started, how long a list of tools is kept | `plugins/servers/index.ts` |
+| what agents are told of the connected servers before they search | `plugins/agents/index.ts` |
+| how the tools of a server are named in scripts | `named` in `plugins/servers/index.ts` |
+| what a script gets from an answer | `plugins/servers/value.ts` |
+| MCP over HTTP | `plugins/servers/http.ts` |
+| the processes of the local servers | `plugins/liquid/pipes`. **Any change there restarts all of them** |
 
-- Depends on `clay-core` + `clay-isolate-quickjs` pinned to the Clay v0.1.0 Git tag. The only other deps are
-  `serde`, `serde_json`, `tokio` — do not add crates.
-- Never bypasses Clay admission: every persisted plugin is
-  re-admitted on every startup; nothing from disk runs without passing
-  schema/capability/budget/declared-test checks. There is no trusted
-  restore and no force flag. `plugin install` prints the requested
-  capabilities + admission report and activates only on admission;
-  `plugin check` runs the same checks (submit plus throwaway activation
-  on a per-process runtime, so load failures such as syntax errors with
-  `tests: []` fail identically) without persisting anything. GitHub clones land in a temp dir removed afterwards.
-  Persisted submissions live under `<state-dir>/plugins/<name>.json`
-  (the pre-v0.3.1 `overlays/` dir is still read as a fallback).
-- Host-only secrets: `${VAR}` / `{env:VAR}` placeholders expand from
-  the host environment only in host memory at downstream spawn time.
-  Expanded values are never persisted to `servers.json`, never
-  returned by `search`, and never visible to guest JS or `inspect`.
-- Default startup registers **no** demo tools. Demo tools
-  (`flaky_ping`, `echo_secret`, …) exist only behind `--demo` or via
-  `ToolRegistry::with_builtins()` in library/test code.
+A call goes `script.exec` > `policy.run` > `servers.use` > `pipes.ask`, or HTTP. `servers.use` refuses anyone but `policy`.
 
-## Gates (all must pass before declaring done)
+Scripts run in Psychoscript, and `health` in `plugins/script/index.ts` runs one before each load. The tests are `bun test`, about
+20 seconds, on a copy with a home folder of its own.
 
-```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
-```
+## Liquid
 
-Never `git commit` or `git push` without a direct order.
+- **Plugins & layout:** Plugins are discovered under `plugins/` (including nested folders; discovery stops inside any
+  folder with `plugin.json` or a builder-matched entrypoint like `index.ts`, `server.ts`, `index.py`, `server.py`, or
+  `package.blood`). Official plugins from `liquid-plugins` live in `plugins/liquid/<name>/`; app and external Git
+  plugins live in `plugins/<name>/`.
+- **Direct vs builder plugins:** Direct runnable plugins need only `{ "run": [...] }` in `plugin.json` and speak
+  JSON-RPC 2.0 (`protocolVersion: 2`) over stdio. Builder plugins declare `"role": "builder"` and `"match"`. There is
+  no app-level `"language"` requirement.
+- **Process & swap boundaries:** Keep plugins cohesive rather than splitting every small file into its own OS process.
+  A load restarts only the plugins that changed, and in-memory variables are lost. Save durable data in a state, and
+  reattach to long-running external worker/process jobs by **job ID** rather than expecting live closures across swaps.
+  When a state's format changes, bump `{ "state": { "notes": 2 } }` in `plugin.json` and implement `convert`
+  (`state/migrate`).
+- **Keep long-lived resources isolated:** Put anything that stays open (a browser, socket, or connection) in a small
+  plugin that only holds it, and open it in `start()` (`lifecycle/activate`). For exclusive resources like a port, add
+  `{ "single": true }` to `plugin.json`. For MCP servers, run `./codemode add pipes`.
+- **Stage 0 direct plugin gotchas:** For direct `{ "build", "run" }` plugins, `build` runs in `plugins/<name>/` and
+  default `"keep"` is `["."]`. For compiled builds (Cargo/Rust), always set `"keep": ["target/release/<bin>"]` so build
+  artifacts aren't copied into `data/programs/<hash>/`. Use `appDir()` (from `initialize`) to read files outside
+  `plugins/`, and `folder()` (`dataDir`) for persistent plugin files. Always log to `stderr`, never `stdout`.
+- **Discover, add, and remove plugins:**
+  - `liquid search <query>` finds official plugins, builders, and templates. Plugins that others made for an app have the
+    GitHub topic `<app>-plugin`.
+  - `./codemode add NAME` puts an official plugin in `plugins/liquid/<name>/` and loads it (pass `--no-load` to inspect
+    first). `./codemode add LINK` puts one from Git in `plugins/<name>/`, and none of it runs until you load: read it first.
+  - `./codemode remove NAME` removes a plugin and loads (undoable with `./codemode undo N`).
+- **Verify, inspect, and roll back:**
+  - `./codemode check` builds and validates edits without switching versions.
+  - `./codemode status --live` shows running PIDs, in-flight calls, and active contributions (`host/inspect`).
+  - `./codemode versions`, `show N`, `undo N [--restore-state]`, and `back N [--restore-state]` inspect and revert
+    changes.
+  - Add `"test": [...]` in `liquid.json` to run tests automatically before `load`, `update`, and `apply`.
+  - Test tools against isolated data with `LIQUID_DATA=$(mktemp -d)` so you don't touch real saved state.
+- **Collaborate and share:** `./codemode copy NAME` creates an isolated working copy. `./codemode show LINK` /
+  `./codemode apply LINK` inspect and merge changes from another copy. `./codemode show N --patch` exports a patch.
+
+If a tool of the app has the same name as one of these commands, the tool wins. Put `app` in front for the command, as
+in `./codemode app add LINK`.
+
+Keep this file useful to the next agent.
+
+Docs: `./codemode docs` (app guide), `./codemode docs languages` (JSON-RPC 2.0 & builder contract), `liquid search`.

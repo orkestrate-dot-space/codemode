@@ -1,0 +1,16 @@
+{
+  "role": "builder",
+  "build": [
+    "bun",
+    "install"
+  ],
+  "run": [
+    "bun",
+    "language.ts"
+  ],
+  "match": [
+    "index.ts",
+    "server.ts"
+  ],
+  "from": "https://github.com/orkestrate-dot-space/liquid-plugins#typescript f16f3244d800fd99f1e317ca4747370fc751bad6"
+}

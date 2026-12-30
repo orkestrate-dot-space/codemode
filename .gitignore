@@ -1,7 +1,3 @@
-/target
-.clay-codemode
-.codemode
-**/*.rs.bk
-
-/npm/prebuilt/
-/npm/*.tgz
+.env
+.liquid/
+node_modules/

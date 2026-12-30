@@ -1,0 +1,8 @@
+#!/bin/sh
+# The command of the app codemode. It can be linked into a folder on your PATH.
+here=$(dirname -- "$(readlink -f -- "$0")")
+liquid=${LIQUID:-$(command -v liquid || echo "$HOME/.local/bin/liquid")}
+command -v "$liquid" >/dev/null 2>&1 || { echo "codemode runs on Liquid, which was not found. To get it: curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh" >&2; exit 127; }
+# `allow` and `connect --writes` ask the person at this terminal. Codemode runs in the background and has to be told which it is.
+case ${1-} in allow|connect) word=$1; shift; set -- "$word" --terminal "$(tty)" "$@" ;; esac
+exec "$liquid" --as codemode --app "$here" "$@"

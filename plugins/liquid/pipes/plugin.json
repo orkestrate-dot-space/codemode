@@ -1,0 +1,4 @@
+{
+  "builder": "typescript",
+  "from": "https://github.com/orkestrate-dot-space/liquid-plugins#pipes/typescript f16f3244d800fd99f1e317ca4747370fc751bad6"
+}
