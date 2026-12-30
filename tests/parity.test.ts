@@ -199,3 +199,20 @@ test('script loader rejects sdk/ imports, supports lib/ helpers, and preflight s
   expect(serversSrc).not.toContain('export async function sdk(')
   expect(serversSrc).toContain('await fresh(name, s, true)')
 })
+
+test('codemode help is curated and codemode run --help prints usage without invoking Liquid', () => {
+  const cli = join(import.meta.dir, '..', 'codemode')
+  const h = spawnSync(cli, ['help'], { encoding: 'utf8' })
+  expect(h.status).toBe(0)
+  expect(h.stdout).toContain('run <file|->')
+  expect(h.stdout).toContain('import')
+  expect(h.stdout).toContain('doctor')
+  expect(h.stdout).toContain('audit')
+  expect(h.stdout).not.toContain('askable')
+  expect(h.stdout).not.toContain('forget')
+
+  const rh = spawnSync(cli, ['run', '--help'], { encoding: 'utf8' })
+  expect(rh.status).toBe(0)
+  expect(rh.stdout).toContain('usage: codemode run <file|->')
+  expect(rh.stdout).not.toContain('import-source')
+})
