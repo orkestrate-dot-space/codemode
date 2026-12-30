@@ -13,6 +13,7 @@ for the person you work for to decide.
 | To change | Edit |
 |---|---|
 | what a script has besides `tools`, such as a helper | `globals` in `plugins/script/index.ts` |
+| virtual `lib/` & `sdk/` imports, preflight, `sliceResult` | `plugins/script/index.ts` (`sdks`/`sdk` RPCs in `plugins/servers/index.ts`) |
 | how long a script may run and how much it shows, for every script | `plugins/script/.env`, or the top of `plugins/script/index.ts` |
 | which calls are refused | `may` in `plugins/policy/index.ts` |
 | how the person is asked | `plugins/policy/terminal.ts`; the `codemode` command passes on which terminal it is |

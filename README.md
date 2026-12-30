@@ -22,7 +22,7 @@ codemode doctor               # check Liquid, Bun, and connected servers
 codemode audit                # inspect the append-only 0o600 policy audit log
 ```
 
-Background runs are available through `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume`.
+Background runs are available through `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume`. Scripts can also import virtual helpers (`import { ... } from 'lib/<name>'` or `'sdk/<server>/<name>'`), page long spilled outputs with `sliceResult(id, offset, length)`, and preview tool references/approvals with `script.preflight({ code })`.
 
 codemode is a [Liquid](https://github.com/orkestrate-dot-space/liquid) app: its source is yours, and an agent can change it
 while it works. An agent that runs scripts over its tools by itself does not need codemode. Connect it to your apps directly.

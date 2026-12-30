@@ -126,3 +126,59 @@ test('import config fixtures parse Claude/OpenCode/omp shapes cleanly', () => {
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('Http resumes initial session without initialize, falls back on 404, and clears on close', async () => {
+  const seen: string[] = []
+  let validSession = 'persisted-1'
+  let cleared: any = 'unset'
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (req.method === 'DELETE') {
+        seen.push('DELETE')
+        return new Response(null, { status: 204 })
+      }
+      const msg: any = await req.json()
+      seen.push(msg.method)
+      if (msg.method === 'initialize') {
+        validSession = 'fresh-2'
+        return new Response(
+          JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {} } }),
+          { headers: { 'content-type': 'application/json', 'mcp-session-id': validSession } },
+        )
+      }
+      if (msg.method === 'notifications/initialized') return new Response(null, { status: 202 })
+      if (req.headers.get('mcp-session-id') !== validSession) return new Response('gone', { status: 404 })
+      return new Response(
+        JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { session: validSession } }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+    },
+  })
+  try {
+    const http = new Http(
+      `http://127.0.0.1:${server.port}/mcp`,
+      {},
+      { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } },
+      {},
+      {
+        initial: { session: 'persisted-1', version: '2025-06-18' },
+        onSession: (s) => { cleared = s },
+      },
+    )
+    const r1 = await http.request('ping', {}, 5, new AbortController().signal)
+    expect(r1.result).toEqual({ session: 'persisted-1' })
+    expect(seen).toEqual(['ping'])
+
+    validSession = 'rotated-server-drop'
+    const r2 = await http.request('ping', {}, 5, new AbortController().signal)
+    expect(r2.result).toEqual({ session: 'fresh-2' })
+    expect(seen).toContain('initialize')
+
+    await http.close()
+    expect(seen.at(-1)).toBe('DELETE')
+    expect(cleared).toEqual({})
+  } finally {
+    server.stop(true)
+  }
+})
