@@ -50,7 +50,7 @@ export async function search({ query, server, limit = LIMIT }: {
     const blocked = new Set(judged.filter((j) => j.blocked).map((j) => j.name))
     return s.tools.map((tool) => ({ server: s.name, tool, blocked: blocked.has(tool.id), score: 0, matched: 0 }))
   }))).flat()
-  const lost = servers.filter((s) => s.why).map((s) => `// ${s.name} cannot be reached now: ${s.why}`)
+  const lost = servers.filter((s) => s.why).map((s) => `// ${s.name} cannot be reached now: ${s.why!.replace(/[\r\n]+/g, ' ')}`)
   const words = [...new Set(tokenize(query ?? ''))]
 
   if (!words.length && !server) {

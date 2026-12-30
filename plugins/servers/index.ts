@@ -167,42 +167,6 @@ export async function apps() {
   return left.length ? `${left.map((a) => `${a.name}  ${a.folder}`).join('\n')}\n\nTo connect one: ${command()} connect NAME, or with a name of your choice: connect NAME --folder FOLDER` : 'There are no other Liquid apps.'
 }
 
-/** The SDKs that connected Liquid apps offer, from their lib folder. @readonly */
-export async function sdks({ server }: { server?: string } = {}) {
-  const all = (await servers.all()).filter(({ value }) => !!value.app)
-  if (server) {
-    const one = await servers.get(server)
-    if (!one) throw new Error(await noServer(server))
-    if (!one.app) throw new Error(`${server} is not a Liquid app`)
-  }
-  const out: { server: string, name: string, id: string }[] = []
-  for (const { key, value } of all) {
-    if (server && key !== server) continue
-    let files: string[]
-    try { files = readdirSync(join(value.app!, 'lib')) } catch { continue }
-    const names = new Set<string>()
-    for (const file of files) {
-      const m = /^([A-Za-z0-9_-]+)\.(ts|js)$/.exec(file)
-      if (m) names.add(m[1]!)
-    }
-    for (const name of [...names].sort()) out.push({ server: key, name, id: `sdk/${key}/${name}` })
-  }
-  return out
-}
-
-/** Reads one SDK of a connected Liquid app. @readonly */
-export async function sdk({ server, name }: { server: string, name: string }) {
-  const s = await servers.get(server)
-  if (!s) throw new Error(await noServer(server))
-  if (!s.app) throw new Error(`${server} is not a Liquid app`)
-  if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error(`"${name}" is not an SDK name. Use letters, digits, _ and -`)
-  for (const ext of ['ts', 'js']) {
-    const file = join(s.app, 'lib', `${name}.${ext}`)
-    if (existsSync(file)) return { id: `sdk/${server}/${name}`, source: readFileSync(file, 'utf8') }
-  }
-  throw new Error(`${server} has no SDK ${name}`)
-}
-
 /** For the other plugins: what each server offered when it was last asked, or offers now when `now` is given. */
 export async function offers({ now, server }: { now?: boolean, server?: string }) {
   const all = (await servers.all()).filter((s) => !server || s.key === server)
@@ -211,7 +175,7 @@ export async function offers({ now, server }: { now?: boolean, server?: string }
   return Promise.all(all.map(async ({ key: name, value: s }) => {
     const about = s.app ? purpose(s.app) : undefined
     if (!now) return { name, about, tools: last.get(name) ?? [] }
-    try { return { name, about, tools: await fresh(name, s) } } catch (e) { return { name, about, tools: last.get(name) ?? [], why: (e as Error).message } }
+    try { return { name, about, tools: await fresh(name, s, true) } } catch (e) { return { name, about, tools: last.get(name) ?? [], why: (e as Error).message } }
   }))
 }
 

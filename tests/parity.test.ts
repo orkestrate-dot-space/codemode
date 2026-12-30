@@ -182,3 +182,20 @@ test('Http resumes initial session without initialize, falls back on 404, and cl
     server.stop(true)
   }
 })
+
+test('script loader rejects sdk/ imports, supports lib/ helpers, and preflight scans templates + lib/ modules', () => {
+  const scriptSrc = readFileSync(join(import.meta.dir, '..', 'plugins/script/index.ts'), 'utf8')
+  expect(scriptSrc).not.toContain("call('servers.sdk'")
+  expect(scriptSrc).not.toContain('sdk/${o.name}/${t.as}')
+  expect(scriptSrc).toContain('Only local lib/<name> modules are available.')
+  expect(scriptSrc).toContain('stripCommentsAndStrings(expr)')
+  expect(scriptSrc).toContain('collectCodeSources(code)')
+
+  const catalogSrc = readFileSync(join(import.meta.dir, '..', 'plugins/catalog/index.ts'), 'utf8')
+  expect(catalogSrc).toContain("s.why!.replace(/[\\r\\n]+/g, ' ')")
+
+  const serversSrc = readFileSync(join(import.meta.dir, '..', 'plugins/servers/index.ts'), 'utf8')
+  expect(serversSrc).not.toContain('export async function sdks(')
+  expect(serversSrc).not.toContain('export async function sdk(')
+  expect(serversSrc).toContain('await fresh(name, s, true)')
+})

@@ -257,8 +257,9 @@ export async function preflight({ code }: {
   /** The script to check. */
   code: string
 }) {
-  const refs = extractToolRefs(code)
   const offers: Offer[] = await call('servers.offers', {})
+  const sources = await collectCodeSources(code)
+  const refs = extractToolRefsFromSources(sources)
   const blockedByServer = await findBlockedRefs(refs, offers)
   const referenced = [...new Set(refs.map((r) => `${r.server}.${r.tool}`))].sort()
   const blocked: string[] = []
@@ -453,10 +454,11 @@ function importBindingLines(clause: string, ref: string): string[] {
     const close = rest.lastIndexOf('}')
     if (close < 0) throw new Error(`Invalid named import: ${clause}`)
     const inner = rest.slice(1, close).trim()
-    const entries = inner ? inner.split(',').map((p) => p.trim()).filter(Boolean).map((p) => {
+    const entries = inner ? inner.split(',').map((p) => p.trim()).filter(Boolean).flatMap((p) => {
+      if (/^type\s+/.test(p)) return []
       const m = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(p)
-      if (m) return `${m[1]}: ${m[2]}`
-      if (/^[A-Za-z_$][\w$]*$/.test(p)) return p
+      if (m) return [`${m[1]}: ${m[2]}`]
+      if (/^[A-Za-z_$][\w$]*$/.test(p)) return [p]
       throw new Error(`Invalid named import: ${p}`)
     }) : []
     if (entries.length) out.push(`const { ${entries.join(', ')} } = ${ref};`)
@@ -592,6 +594,27 @@ function rewriteExports(src: string): { body: string, exports: ModuleExport[] } 
         if (ch === "'" || ch === '"' || ch === '`') { k = ch === '`' ? skipTemplate(src, k) : skipQuoted(src, k); expectName = false; continue }
         if (expectName) {
           k = skipBlank(src, k)
+          const chNow = src[k]
+          if (chNow === '{' || chNow === '[') {
+            const closeChar = chNow === '{' ? '}' : ']'
+            let p = k + 1
+            let d = 1
+            while (p < src.length && d > 0) {
+              if (src[p] === chNow) d++
+              else if (src[p] === closeChar) d--
+              p++
+            }
+            const pat = src.slice(k + 1, p - 1)
+            for (const part of pat.split(',').map((x) => x.trim()).filter(Boolean)) {
+              const cleaned = part.replace(/^\.\.\./, '').split('=')[0]!.trim()
+              const alias = /^[A-Za-z_$][\w$]*\s*:\s*([A-Za-z_$][\w$]*)$/.exec(cleaned)
+              const ident = alias ? alias[1]! : /^[A-Za-z_$][\w$]*$/.exec(cleaned)?.[0]
+              if (ident) exports.push({ local: ident, exported: ident })
+            }
+            k = p
+            expectName = false
+            continue
+          }
           const m = /^[A-Za-z_$][\w$]*/.exec(src.slice(k))
           if (m) {
             exports.push({ local: m[0], exported: m[0] })
@@ -650,7 +673,7 @@ function parseModuleSource(source: string): ParsedModule {
   return { body, exports, imports: imports.map((imp) => ({ clause: imp.clause, spec: imp.spec })) }
 }
 
-function availableModules(offers: Offer[]): { lib: string[], sdk: string[] } {
+function availableModules(): string[] {
   const lib: string[] = []
   try {
     const dir = join(appDir(), 'lib')
@@ -664,49 +687,50 @@ function availableModules(offers: Offer[]): { lib: string[], sdk: string[] } {
       }
     }
   } catch {}
-  lib.sort()
-  const sdk: string[] = []
-  for (const o of offers) for (const t of o.tools) sdk.push(`sdk/${o.name}/${t.as}`)
-  sdk.sort()
-  return { lib, sdk }
+  return lib.sort()
 }
 
-function availableSummary(offers: Offer[]): string {
-  const { lib, sdk } = availableModules(offers)
-  return `Available modules: lib/: ${lib.length ? lib.join(', ') : 'none'}; sdk/: ${sdk.length ? sdk.join(', ') : 'none'}.`
+function availableSummary(): string {
+  const lib = availableModules()
+  return `Available lib/ modules: ${lib.length ? lib.join(', ') : 'none'}.`
 }
 
-async function readModuleSource(spec: string, offers: Offer[]): Promise<string> {
+async function readModuleSource(spec: string): Promise<string> {
   if (spec.startsWith('lib/')) {
     const name = spec.slice(4)
     if (!/^[A-Za-z0-9_-]+$/.test(name)) {
-      throw new Error(`Invalid module "${spec}": lib/<name> takes letters, digits, _ and -. ${availableSummary(offers)}`)
+      throw new Error(`Invalid module "${spec}": lib/<name> takes letters, digits, _ and -. ${availableSummary()}`)
     }
     for (const ext of ['ts', 'js']) {
       const file = join(appDir(), 'lib', `${name}.${ext}`)
       if (existsSync(file)) return readFileSync(file, 'utf8')
     }
-    throw new Error(`There is no module "${spec}". ${availableSummary(offers)}`)
+    throw new Error(`There is no module "${spec}". ${availableSummary()}`)
   }
-  if (spec.startsWith('sdk/')) {
-    const parts = spec.split('/')
-    const [server, name] = parts.slice(1)
-    if (parts.length !== 3 || !/^[A-Za-z0-9_-]+$/.test(server ?? '') || !/^[A-Za-z0-9_-]+$/.test(name ?? '')) {
-      throw new Error(`Invalid module "${spec}": sdk/<server>/<name> takes letters, digits, _ and - for both parts. ${availableSummary(offers)}`)
-    }
-    let result: any
-    try {
-      result = await call('servers.sdk', { server, name })
-    } catch (e) {
-      throw new Error(`Could not load "${spec}": ${(e as Error).message}`)
-    }
-    if (typeof result?.source !== 'string') throw new Error(`Could not load "${spec}": servers.sdk returned no source.`)
-    return result.source
-  }
-  throw new Error(`Cannot import "${spec}". Only lib/<name> and sdk/<server>/<name> modules are available. ${availableSummary(offers)}`)
+  throw new Error(`Cannot import "${spec}". Only local lib/<name> modules are available. ${availableSummary()}`)
 }
 
-async function loadModules(code: string, offers: Offer[]): Promise<{ prelude: string, code: string }> {
+async function collectCodeSources(code: string): Promise<string[]> {
+  const sources = [code]
+  const seen = new Set<string>()
+  const visit = async (src: string) => {
+    for (const imp of parseImports(src)) {
+      if (seen.has(imp.spec)) continue
+      seen.add(imp.spec)
+      try {
+        const mod = await readModuleSource(imp.spec)
+        sources.push(mod)
+        await visit(mod)
+      } catch {
+        // Advisory preflight ignores missing/invalid modules; runtime reports them.
+      }
+    }
+  }
+  await visit(code)
+  return sources
+}
+
+async function loadModules(code: string): Promise<{ prelude: string, code: string }> {
   const imports = parseImports(code)
   if (!imports.length) return { prelude: '', code }
   const declarations: string[] = []
@@ -716,7 +740,7 @@ async function loadModules(code: string, offers: Offer[]): Promise<{ prelude: st
     const existing = loaded.get(spec)
     if (existing !== undefined) return existing
     if (stack.includes(spec)) throw new Error(`Circular module import: ${[...stack, spec].join(' -> ')}`)
-    const source = await readModuleSource(spec, offers)
+    const source = await readModuleSource(spec)
     const parsed = parseModuleSource(source)
     const depIndexes: { clause: string, index: number }[] = []
     for (const imp of parsed.imports) {
@@ -731,7 +755,7 @@ async function loadModules(code: string, offers: Offer[]): Promise<{ prelude: st
     const ret = parsed.exports.length
       ? `{ ${parsed.exports.map((e) => e.exported === e.local ? e.local : `${JSON.stringify(e.exported)}: ${e.local}`).join(', ')} }`
       : '{}'
-    declarations.push(`const __mod_${index} = (() => {\n${lines.length ? `${lines.join('\n')}\n` : ''}${parsed.body}\n  return ${ret};\n})();`)
+    declarations.push(`const __mod_${index} = await (async () => {\n${lines.length ? `${lines.join('\n')}\n` : ''}${parsed.body}\n  return ${ret};\n})();`)
     return index
   }
 
@@ -739,8 +763,11 @@ async function loadModules(code: string, offers: Offer[]): Promise<{ prelude: st
   const stripped: string[] = []
   let last = 0
   for (const imp of imports) {
-    const index = await ensure(imp.spec, [])
-    for (const line of importBindingLines(imp.clause, `__mod_${index}`)) topBindings.push(line)
+    const isTypeOnly = /^\s*type\s+/.test(imp.clause)
+    if (!isTypeOnly) {
+      const index = await ensure(imp.spec, [])
+      for (const line of importBindingLines(imp.clause, `__mod_${index}`)) topBindings.push(line)
+    }
     stripped.push(code.slice(last, imp.start), blankText(code.slice(imp.start, imp.end)))
     last = imp.end
   }
@@ -772,8 +799,40 @@ function stripCommentsAndStrings(src: string): string {
       if (i < src.length) { out += '  '; i += 2 }
       continue
     }
-    if (c === "'" || c === '"' || c === '`') {
-      const end = c === '`' ? skipTemplate(src, i) : skipQuoted(src, i)
+    if (c === '`') {
+      out += ' '
+      i++
+      while (i < src.length && src[i] !== '`') {
+        if (src[i] === '\\') { out += '  '; i += 2; continue }
+        if (src[i] === '$' && src[i + 1] === '{') {
+          out += '  '
+          i += 2
+          let depth = 1
+          let expr = ''
+          while (i < src.length && depth > 0) {
+            const ch = src[i]!
+            if (ch === "'" || ch === '"') {
+              const qEnd = skipQuoted(src, i)
+              expr += blankText(src.slice(i, qEnd))
+              i = qEnd
+              continue
+            }
+            if (ch === '{') depth++
+            else if (ch === '}') { depth--; if (depth === 0) { i++; break } }
+            expr += ch
+            i++
+          }
+          out += stripCommentsAndStrings(expr) + ' '
+          continue
+        }
+        out += src[i] === '\n' ? '\n' : ' '
+        i++
+      }
+      if (i < src.length) { out += ' '; i++ }
+      continue
+    }
+    if (c === "'" || c === '"') {
+      const end = skipQuoted(src, i)
       out += blankText(src.slice(i, end))
       i = end
       continue
@@ -829,8 +888,23 @@ async function findBlockedRefs(refs: ToolRef[], offers: Offer[]): Promise<Map<st
   return new Map([...blocked].sort(([a], [b]) => a.localeCompare(b)))
 }
 
+function extractToolRefsFromSources(sources: string[]): ToolRef[] {
+  const seen = new Set<string>()
+  const refs: ToolRef[] = []
+  for (const src of sources) {
+    for (const ref of extractToolRefs(src)) {
+      const key = `${ref.server}.${ref.tool}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      refs.push(ref)
+    }
+  }
+  return refs
+}
+
 async function batchAllowHints(code: string, offers: Offer[]): Promise<string[]> {
-  const refs = extractToolRefs(code)
+  const sources = await collectCodeSources(code)
+  const refs = extractToolRefsFromSources(sources)
   if (!refs.length) return []
   const blockedByServer = await findBlockedRefs(refs, offers)
   const hints: string[] = []
@@ -843,7 +917,7 @@ async function batchAllowHints(code: string, offers: Offer[]): Promise<string[]>
 
 async function run(code: string, args: Record<string, unknown>, offers: Offer[], most: Limits, signal: AbortSignal, onProgram?: (p: any) => void): Promise<string> {
   const ran: Ran = { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false }
-  const loaded = await loadModules(code, offers)
+  const loaded = await loadModules(code)
   const runtime = makeRuntime(args, offers, most, ran)
   const fullCode = `${PRELUDE}${loaded.prelude}${loaded.code}`
   let r
