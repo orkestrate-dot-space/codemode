@@ -20,11 +20,12 @@ Commands:
   allow SERVER [TOOLS...]    allow mutating tools (asks in a real terminal)
   deny SERVER [TOOLS...]     deny tools or reset a server to read-only
   run <file|-> [options]     run a JS/TS script from a file or stdin
-  import [--from PATH]       import MCP configs (read-only by default)
+  import [--from PATH] [--dry-run]  connect MCP configs as read-only servers (--dry-run previews)
   doctor                     check Liquid, Bun, and connected servers
   audit                      inspect the append-only policy audit log
   mcp --help                 how to connect codemode to your agent
   load -m "why"              load local edits live
+  update                     get the latest version and keep local changes
   undo N                     roll back to version N
 
 Run `codemode run --help` for script flags, or `codemode app help` for all Liquid/plugin commands.

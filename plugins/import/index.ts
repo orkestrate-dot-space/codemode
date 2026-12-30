@@ -447,7 +447,7 @@ export async function doctor() {
     allGood = false
     offers = []
     lines.push(`Servers: could not check: ${(e as Error).message}`)
-    hints.push('Check that the servers plugin is healthy, then try: codemode list')
+    hints.push('Could not load connected servers. Run codemode list to see the error.')
   }
   if (!offers.length) {
     lines.push('Servers: none connected')

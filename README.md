@@ -51,7 +51,8 @@ codemode mcp --help                                        # how to add codemode
 `codemode apps` lists the Liquid apps you could connect, `list` shows what is connected, and `disconnect NAME` ends it.
 
 Keys belong in `plugins/servers/.env` in codemode's folder (`~/.local/share/liquid/apps/codemode`), as `LINEAR_KEY=...`, and are named with `${LINEAR_KEY}`. Run
-`codemode load -m "a key"` after you change that file. Signing in through the browser (OAuth) does not work yet.
+`codemode load -m "a key"` after you change that file. To sign in through the browser for an HTTP server, connect it with
+`codemode connect NAME --url URL --oauth`; if the sign-in ends, run `codemode login NAME` to sign in again.
 
 ## What scripts may do
 
