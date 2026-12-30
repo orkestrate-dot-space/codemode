@@ -5,4 +5,90 @@ liquid=${LIQUID:-$(command -v liquid || echo "$HOME/.local/bin/liquid")}
 command -v "$liquid" >/dev/null 2>&1 || { echo "codemode runs on Liquid, which was not found. To get it: curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh" >&2; exit 127; }
 # `allow` and `connect --writes` ask the person at this terminal. Codemode runs in the background and has to be told which it is.
 case ${1-} in allow|connect) word=$1; shift; set -- "$word" --terminal "$(tty)" "$@" ;; esac
+case ${1-} in
+  run)
+    shift
+    command -v bun >/dev/null 2>&1 || { echo "codemode run needs Bun, which was not found. To get it: curl -fsSL https://bun.sh/install | bash" >&2; exit 127; }
+    payload=$(bun -e '
+const fs = require("node:fs")
+const argv = process.argv.slice(1)
+let file
+let args
+let timeoutSeconds
+let maxCalls
+let maxOutput
+function fail(message) { console.error("codemode run: " + message); process.exit(2) }
+function numberFlag(flag, raw) {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) fail(flag + " wants a number, got " + JSON.stringify(raw))
+  return n
+}
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i]
+  if (a === "--help" || a === "-h") {
+    console.log("usage: codemode run <file|-> [--args JSON] [--timeout S] [--max-calls N] [--max-output N]")
+    process.exit(0)
+  }
+  if (a === "-" && file === undefined) { file = a; continue }
+  if (a === "--args" || a.startsWith("--args=")) {
+    const raw = a === "--args" ? argv[++i] : a.slice(7)
+    if (raw === undefined) fail("--args needs JSON")
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("--args must be a JSON object")
+      args = parsed
+    } catch (e) { fail("--args is not valid JSON: " + e.message) }
+    continue
+  }
+  if (a === "--timeout" || a === "--timeout-seconds" || a.startsWith("--timeout=") || a.startsWith("--timeout-seconds=")) {
+    const flag = a.startsWith("--timeout-seconds") ? "--timeout-seconds" : "--timeout"
+    const raw = a.includes("=") ? a.slice(a.indexOf("=") + 1) : argv[++i]
+    if (raw === undefined) fail(flag + " needs seconds")
+    timeoutSeconds = numberFlag(flag, raw)
+    continue
+  }
+  if (a === "--max-calls" || a.startsWith("--max-calls=")) {
+    const raw = a === "--max-calls" ? argv[++i] : a.slice("--max-calls=".length)
+    if (raw === undefined) fail("--max-calls needs a number")
+    maxCalls = numberFlag("--max-calls", raw)
+    continue
+  }
+  if (a === "--max-output" || a.startsWith("--max-output=")) {
+    const raw = a === "--max-output" ? argv[++i] : a.slice("--max-output=".length)
+    if (raw === undefined) fail("--max-output needs a number")
+    maxOutput = numberFlag("--max-output", raw)
+    continue
+  }
+  if (a.startsWith("-") && file === undefined) fail("unknown option " + a)
+  if (file !== undefined) fail("unexpected argument " + a)
+  file = a
+}
+if (file === undefined) fail("give a script file or - for stdin (see: codemode run --help)")
+let code
+if (file === "-") code = await Bun.stdin.text()
+else {
+  try { code = fs.readFileSync(file, "utf8") } catch (e) { fail("cannot read " + file + ": " + e.message) }
+}
+const payload = { code }
+if (args !== undefined) payload.args = args
+if (timeoutSeconds !== undefined) payload.timeoutSeconds = timeoutSeconds
+if (maxCalls !== undefined) payload.maxCalls = maxCalls
+if (maxOutput !== undefined) payload.maxOutput = maxOutput
+process.stdout.write(JSON.stringify(payload))
+' "$@") || exit $?
+    exec "$liquid" --as codemode --app "$here" call script.exec "$payload"
+    ;;
+  doctor)
+    shift
+    exec "$liquid" --as codemode --app "$here" call import.doctor "$@"
+    ;;
+  audit)
+    shift
+    exec "$liquid" --as codemode --app "$here" call policy.audit "$@"
+    ;;
+  import)
+    shift
+    exec "$liquid" --as codemode --app "$here" call import.importConfig "$@"
+    ;;
+esac
 exec "$liquid" --as codemode --app "$here" "$@"
