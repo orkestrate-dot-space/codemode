@@ -22,7 +22,7 @@ codemode doctor               # check Liquid, Bun, and connected servers
 codemode audit                # inspect the append-only 0o600 policy audit log
 ```
 
-Background runs are available through the Liquid app/CLI tools `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume` (the CLI exposes them as `codemode launch`, `status`, `cancel`, `suspend`, and `resume`), and `script.preflight({ code })` is a Liquid app/CLI tool too (`codemode preflight`). The MCP server exposes only `catalog.search` and `script.exec`. Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`), page long spilled outputs with `sliceResult(id, offset, length)`.
+Background runs are available through the Liquid app/CLI tools `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume` (the CLI exposes them as `codemode launch`, `status`, `cancel`, `suspend`, and `resume`), and `script.preflight({ code })` is a Liquid app/CLI tool too (`codemode preflight`). The MCP server exposes only `catalog.search` and `script.exec`. Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`) and page long spilled outputs with `sliceResult(id, offset, length)`.
 
 codemode is a [Liquid](https://github.com/orkestrate-dot-space/liquid) app: its source is yours, and an agent can change it
 while it works. An agent that runs scripts over its tools by itself does not need codemode. Connect it to your apps directly.
@@ -94,9 +94,7 @@ time limit of its own for a tool.
 codemode 0.4.0 is a new program. It does not read the settings, imported servers or plugins of the older ones, so connect your
 servers again. The tool `execute` is now `exec`, and scripts call `tools.server.tool(...)`.
 
-The npm package `@orkestrate/codemode` stays at 0.3.3 and keeps working. Its command is called `codemode` too, so if you installed
-it with `npm install -g`, run `npm uninstall -g @orkestrate/codemode` first. Its source and guide are under the tag
-[`v0.3.3`](https://github.com/orkestrate-dot-space/codemode/tree/v0.3.3).
+The npm package `@orkestrate/codemode` stays at 0.3.3 and keeps working. Its source and guide are under the tag [`v0.3.3`](https://github.com/orkestrate-dot-space/codemode/tree/v0.3.3).
 
 ## License
 

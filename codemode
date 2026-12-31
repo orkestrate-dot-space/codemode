@@ -27,7 +27,7 @@ Commands:
   load -m "why"              load local edits live
   update                     get the latest version and keep local changes
   undo N                     roll back to version N
-  script.launch/status/cancel/suspend/resume/preflight  background scripts and preflight (`codemode app help`)
+  launch|status|cancel|suspend|resume|preflight  background scripts and preflight (`codemode app help`)
 
 Run `codemode run --help` for script flags, or `codemode app help` for all Liquid/plugin commands.
 EOF

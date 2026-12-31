@@ -96,6 +96,12 @@ test('codemode CLI runs script from stdin via `codemode run -` and supports doct
     const d = spawnSync(cli, ['doctor'], { env: { ...process.env, LIQUID: fakeBin }, encoding: 'utf8' })
     expect(d.status).toBe(0)
     expect(readFileSync(log, 'utf8')).toContain('call import.doctor')
+    const a = spawnSync(cli, ['audit'], { env: { ...process.env, LIQUID: fakeBin }, encoding: 'utf8' })
+    expect(a.status).toBe(0)
+    expect(readFileSync(log, 'utf8')).toContain('call policy.audit')
+    const imp = spawnSync(cli, ['import', '--dry-run'], { env: { ...process.env, LIQUID: fakeBin }, encoding: 'utf8' })
+    expect(imp.status).toBe(0)
+    expect(readFileSync(log, 'utf8')).toContain('call import.importConfig')
     expect(statSync(cli).mode & 0o111).toBeGreaterThan(0)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
