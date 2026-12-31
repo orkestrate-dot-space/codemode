@@ -17,6 +17,23 @@ interface Held {
 const held = new Map<string, Held>()
 /** How many notifications are kept per process; older ones are dropped. */
 const KEEP = 100
+/** The longest line kept from a process's stdout; a longer one is dropped. */
+const MAX_LINE = 16 * 1024 * 1024
+/** Only these of our own environment variables reach a process, with the ones of `env` on top. */
+const SAFE_ENV = ['PATH', 'HOME', 'USER', 'TMPDIR', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'NODE_ENV', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'SYSTEMROOT', 'COMSPEC', 'TEMP', 'TMP', 'PATHEXT']
+/** On Unix each process leads a group of its own, so that it can be ended with everything it started. */
+const GROUPS = process.platform !== 'win32'
+
+function baseEnv(): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue
+    // Windows names them in any case.
+    const upper = process.platform === 'win32' ? key.toUpperCase() : key
+    if (SAFE_ENV.includes(upper) || upper.startsWith('XDG_')) out[key] = value
+  }
+  return out
+}
 
 /**
  * Starts a process that speaks JSON-RPC, one message per line, unless one with this name runs. Gives {pid, fresh, first}; fresh is
@@ -28,15 +45,27 @@ export async function open({ name, command, cwd, env, first }: { name: string, c
   if (!name) throw new Error('a process needs a name')
   const there = held.get(name)
   if (there) return { first: await there.greeted, pid: there.child.pid, fresh: false }
-  const child = spawn(command[0]!, command.slice(1), { cwd, stdio: 'pipe', env: { ...process.env, ...env } })
+  const child = spawn(command[0]!, command.slice(1), { cwd, stdio: 'pipe', detached: GROUPS, env: { ...baseEnv(), ...env } })
   const h: Held = { greeted: Promise.resolve([]), child, waiting: new Map(), errors: '', next: 0, heard: [], seq: 0, toolsDirty: false }
   held.set(name, h)
   let left: string[] = []
+  let size = 0
+  let dropping = false      // in a line that is too long, until its end
   child.stdout.setEncoding('utf8').on('data', (text: string) => {
     const lines = text.split('\n')
-    left.push(lines.shift()!)
-    for (const l of lines) { hear(h, left.join('')); left = [l] }
+    const last = lines.pop()!
+    for (const l of lines) {
+      if (!dropping) hear(h, left.join('') + l)
+      left = []; size = 0; dropping = false
+    }
+    if (dropping) return
+    left.push(last); size += last.length
+    if (size > MAX_LINE) {
+      process.stderr.write(`pipes: ${name} sent a line longer than ${MAX_LINE} characters; it is dropped\n`)
+      left = []; size = 0; dropping = true
+    }
   })
+  child.stdout.on('end', () => { if (!dropping && size) hear(h, left.join('')); left = []; size = 0 })
   child.stderr.setEncoding('utf8').on('data', (text: string) => { h.errors = (h.errors + text).slice(-600) })
   child.stdin.on('error', () => {})      // it has ended, which 'close' tells
   child.on('close', (code, signal) => {
@@ -50,7 +79,7 @@ export async function open({ name, command, cwd, env, first }: { name: string, c
   })
   h.greeted = started.then(() => greet(h, first ?? [])).catch((e) => {
     if (held.get(name) === h) held.delete(name)
-    end(child)
+    void end(child)
     throw e
   })
   return { first: await h.greeted, pid: child.pid, fresh: true }
@@ -133,18 +162,43 @@ export async function close({ name }: { name: string }) {
   held.delete(name)
   h.closed = true
   const ended = new Promise((done) => h.child.once('close', done))
-  end(h.child)
+  await end(h.child)
   await ended
 }
 
-/** Kills a process and everything it started, such as the server behind `npx`. */
-function end(child: ChildProcess): void {
-  if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-    const table = spawnSync('ps', ['-A', '-o', 'pid=', '-o', 'ppid='], { encoding: 'utf8' }).stdout ?? ''
-    const pairs = table.trim().split('\n').map((line) => line.trim().split(/\s+/).map(Number))
-    const all = [child.pid]
-    for (const pid of all) for (const [of, parent] of pairs) if (parent === pid) all.push(of!)
-    for (const pid of all) try { process.kill(pid, 'SIGKILL') } catch {}
+/** Ends every process. Liquid's TypeScript kit does not call it on shutdown; the exit handler below covers that. */
+export async function stop() {
+  await Promise.all([...held.keys()].map((name) => close({ name })))
+}
+
+// Processes lead groups of their own, so they would outlive this one: whatever is left is killed as it exits.
+process.on('exit', () => { for (const h of held.values()) if (h.child.pid !== undefined) signal(h.child.pid, 'SIGKILL') })
+
+const alive = (child: ChildProcess): boolean => child.exitCode === null && child.signalCode === null
+
+/** Sends a signal to a process and everything it started, such as the server behind `npx`. */
+function signal(pid: number, sig: NodeJS.Signals, walk = true): void {
+  if (GROUPS) try { process.kill(-pid, sig); return } catch { /* not a group leader, or the group has gone */ }
+  if (!walk) return
+  const table = spawnSync('ps', ['-A', '-o', 'pid=', '-o', 'ppid='], { encoding: 'utf8' }).stdout ?? ''
+  const pairs = table.trim().split('\n').map((line) => line.trim().split(/\s+/).map(Number))
+  const all = [pid]
+  for (const p of all) for (const [of, parent] of pairs) if (parent === p) all.push(of!)
+  for (const p of all) try { process.kill(p, sig) } catch {}
+}
+
+/** Asks a process and everything it started to end, waits up to 1.5 s, then kills what is left. */
+async function end(child: ChildProcess): Promise<void> {
+  const pid = child.pid
+  if (pid !== undefined && alive(child)) {
+    signal(pid, 'SIGTERM')
+    if (alive(child)) {
+      await new Promise<void>((done) => {
+        const timer = setTimeout(done, 1_500)
+        child.once('exit', () => { clearTimeout(timer); done() })
+      })
+    }
+    signal(pid, 'SIGKILL', alive(child))      // the group may outlive its leader
   }
   for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy()
 }
