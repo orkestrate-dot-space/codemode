@@ -2,12 +2,12 @@
 // Local servers are processes that `pipes` holds, so this plugin can change while they run.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { appDir, call, callerInstance, state, stopped } from 'liquid'
+import { appDir, call, callerInstance, piece, state, stopped } from 'liquid'
 import { Http } from './http.ts'
-import { authorizeOAuth, deleteTokens, getValidToken, refreshOAuthToken } from './oauth.ts'
+import { authorizeOAuth, deleteTokens, getValidToken, PROTOCOL_VERSION, refreshOAuthToken } from './oauth.ts'
 import { valueOf } from './value.ts'
 
 interface Server { command?: string[], cwd?: string, env?: Record<string, string>, url?: string, headers?: Record<string, string>, oauth?: boolean, /** The folder of a Liquid app. */ app?: string, startSeconds?: number }
@@ -22,7 +22,8 @@ const START_SECONDS = 60      // the first start of a server with npx downloads 
 const FRESH_MS = 30_000       // how long a list of tools is used without asking the server again
 
 const servers = state<Server>('servers')
-const httpSessions = state<{ session?: string, version?: string }>('httpSessions')
+/** An HTTP session, and what the server said when it began, since a restored session is not greeted again. */
+const httpSessions = state<{ session?: string, version?: string, instructions?: string, capabilities?: Record<string, unknown> }>('httpSessions')
 const configs = state<string>('configHashes')
 /** What each server offered when it was last asked, so that a script can start without waiting for all of them. */
 const known = state<Tool[]>('known')
@@ -36,9 +37,8 @@ const sessionWrites = new Map<string, Promise<void>>()
 const greetings = new Map<string, { instructions?: string, capabilities?: Record<string, unknown> }>()
 /** The resources and prompts each server offered when last asked, alongside `lists`. */
 const extras = new Map<string, { resources?: any[], prompts?: any[], at: number }>()
-/** False once `pipes` has shown it cannot tell of notifications, so that it is not asked again. */
-let pipeEvents = true
 const EXTRAS_SECONDS = 5
+let progressTokens = 0
 
 /** A name as a script writes it: tools.my_server.list_issues for my-server and list-issues. */
 const written = (name: string): string => name.replace(/[^A-Za-z0-9_$]/g, '_').replace(/^(?=\d)/, '_')
@@ -83,7 +83,9 @@ export async function connect({ name, folder: at, url, header, env, cwd, writes,
   command?: string[]
 }) {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`"${name}" cannot be a name in a script. Use letters, digits and _, such as ${written(name || 'files')}`)
-  if (await servers.get(name)) throw new Error(`there is a server ${name} already. To replace it, first: ${command()} disconnect ${name}`)
+  const existing = await servers.get(name)
+  if (existing?.url && oauth && !at && !words?.length && !writes) return signInInPlace(name, existing, url, header)
+  if (existing) throw new Error(`there is a server ${name} already. To replace it, first: ${command()} disconnect ${name}${existing.url && !existing.oauth ? `. To sign it in through the browser and keep its allow rules: ${command()} connect ${name} --oauth --url ${existing.url}` : ''}`)
   if ([at, url, words?.length].filter(Boolean).length > 1) throw new Error('give one of --folder, --url and a command after --')
   if (oauth && !url) throw new Error('--oauth is only for an MCP server reached with --url')
   if (writes && !(terminal && await call('policy.askable', { terminal }))) throw new Error('--writes takes a person who types yes in a terminal, and this is not one, so nothing was connected. Without --writes the tools that only read can be used at once, and the person can allow others later')
@@ -123,6 +125,27 @@ export async function connect({ name, folder: at, url, header, env, cwd, writes,
   ].join('\n')
 }
 
+/** `connect NAME --oauth` for an HTTP server that is connected already: signs it in and keeps what was allowed for it. */
+async function signInInPlace(name: string, old: Server, url?: string, header?: Record<string, string>): Promise<string> {
+  const s: Server = { ...old, ...(url ? { url } : {}), ...(header ? { headers: header } : {}), oauth: true }
+  if (!/^https?:\/\//.test(s.url!)) throw new Error('--url must begin with https:// or http://')
+  let tools: Tool[]
+  try {
+    await hangUp(name)
+    await httpSessions.remove(name)
+    await authorizeOAuth(name, expand(s.url!), { headers: filled(s.headers ?? {}) })
+    tools = await ask(name, s)
+  } catch (e) {
+    await hangUp(name).catch(() => {})
+    if (!old.oauth) await deleteTokens(name).catch(() => {})
+    throw new Error(`${name} was left as it was: ${(e as Error).message}`)
+  }
+  await servers.set(name, s)
+  await keep(name, tools)
+  const blocked = (await call('policy.judge', { server: name, tools: brief(tools) })).filter((t: any) => t.blocked).length
+  return `Signed in to ${name} and kept its allow rules: ${tools.length} tool${tools.length === 1 ? '' : 's'}, ${tools.length - blocked} of them ready to use.`
+}
+
 /** Disconnects a server or app, and forgets what was allowed for it. */
 export async function disconnect({ name }: { name: string }) {
   if (!await servers.get(name)) throw new Error(await noServer(name))
@@ -132,8 +155,9 @@ export async function disconnect({ name }: { name: string }) {
   await configs.remove(name)
   configHashes.delete(name)
   breakers.delete(name)
-  await call('policy.forget', { server: name })
-  try { await hangUp(name) } finally { await deleteTokens(name); await httpSessions.remove(name) }
+  try { await call('policy.forget', { server: name }) } finally {
+    try { await hangUp(name) } finally { await deleteTokens(name); await httpSessions.remove(name) }
+  }
   return `Disconnected ${name}.`
 }
 
@@ -171,7 +195,8 @@ export async function apps() {
   const taken = new Set((await servers.all()).map((s) => s.value.app))
   const mine = realpathSync(appDir())
   const left = installed().filter((a) => !taken.has(a.folder) && existsSync(a.folder) && realpathSync(a.folder) !== mine)
-  return left.length ? `${left.map((a) => `${a.name}  ${a.folder}`).join('\n')}\n\nTo connect one: ${command()} connect NAME, or with a name of your choice: connect NAME --folder FOLDER` : 'There are no other Liquid apps.'
+  const shown = (a: { name: string }): string => written(a.name) === a.name ? a.name : `${a.name} (connect as ${written(a.name)})`
+  return left.length ? `${left.map((a) => `${shown(a)}  ${a.folder}`).join('\n')}\n\nTo connect one: ${command()} connect NAME, or with a name of your choice: connect NAME --folder FOLDER` : 'There are no other Liquid apps.'
 }
 
 /** For the other plugins: what each server offered when it was last asked, or offers now when `now` is given. */
@@ -211,7 +236,7 @@ export async function resourceTemplates({ server }: { server: string }) {
   let cursor: string | undefined
   try {
     do {
-      const r = await send(server, s, 'resources/templates/list', cursor ? { cursor } : {}, startTime(s))
+      const r = await send(server, s, 'resources/templates/list', cursor ? { cursor } : {}, startTime(s), false)
       all.push(...(r?.resourceTemplates ?? []))
       cursor = r?.nextCursor
     } while (cursor)
@@ -222,7 +247,17 @@ export async function resourceTemplates({ server }: { server: string }) {
   return all
 }
 
-const firstLine = (text?: string): string | undefined => text?.trim().split('\n')[0]?.slice(0, 160) || undefined
+/** The first line of a text, cut at the end of a sentence or a word to fit in 160 characters, without a trailing colon. */
+function firstLine(text?: string): string | undefined {
+  const bare = (s: string): string => s.trim().replace(/[:\s]+$/, '')
+  const line = bare(text?.trim().split('\n')[0] ?? '')
+  if (line.length <= 160) return line || undefined
+  const cut = line.slice(0, 160)
+  const sentence = Math.max(...['. ', '! ', '? '].map((end) => cut.lastIndexOf(end)))
+  if (sentence >= 40) return bare(cut.slice(0, sentence + 1))
+  const word = cut.lastIndexOf(' ')
+  return `${bare(word >= 40 ? cut.slice(0, word) : cut).replace(/[,;.]+$/, '')}…`
+}
 const unsupported = (e: unknown): boolean => /-32601|method not found|not (?:supported|implemented)|unsupported|unknown method/i.test(e instanceof Error ? e.message : String(e))
 /** One line that says how to fix a server that cannot be reached because of its key or sign-in. */
 function hintFor(name: string, s: Server, why: string): string | undefined {
@@ -233,6 +268,8 @@ function hintFor(name: string, s: Server, why: string): string | undefined {
 }
 /** Asks a server for its resources and prompts, each within a few seconds; what it does not support or cannot answer is left out. */
 async function askExtras(name: string, s: Server): Promise<void> {
+  const had = extras.get(name)
+  if (had && Date.now() - had.at < FRESH_MS) return
   const caps = greetings.get(name)?.capabilities
   const listed = async (method: string, key: string, capability: string): Promise<any[] | undefined> => {
     if (caps && !caps[capability]) return undefined
@@ -270,7 +307,8 @@ export async function use({ server, tool, args }: { server: string, tool: string
   if (!s) throw new Error(await noServer(server))
   const t = (await fresh(server, s)).find((t) => t.id === tool)
   if (!t) throw new Error(`${server} no longer has the tool ${tool}`)
-  return valueOf(await send(server, s, 'tools/call', { name: t.name, arguments: args }), !!s.app)
+  const progressToken = `codemode-${process.pid}-${++progressTokens}`
+  return valueOf(await send(server, s, 'tools/call', { name: t.name, arguments: args, _meta: { progressToken } }), !!s.app)
 }
 
 // ---- lists of tools, resources and prompts
@@ -288,7 +326,7 @@ export async function resources({ server }: { server: string }) {
   const all: any[] = []
   let cursor: string | undefined
   do {
-    const r = await send(server, s, 'resources/list', cursor ? { cursor } : {}, startTime(s))
+    const r = await send(server, s, 'resources/list', cursor ? { cursor } : {}, startTime(s), false)
     all.push(...(r?.resources ?? []))
     cursor = r?.nextCursor
   } while (cursor)
@@ -307,7 +345,7 @@ export async function prompts({ server }: { server: string }) {
   const all: any[] = []
   let cursor: string | undefined
   do {
-    const r = await send(server, s, 'prompts/list', cursor ? { cursor } : {}, startTime(s))
+    const r = await send(server, s, 'prompts/list', cursor ? { cursor } : {}, startTime(s), false)
     all.push(...(r?.prompts ?? []))
     cursor = r?.nextCursor
   } while (cursor)
@@ -322,27 +360,28 @@ export async function getPrompt({ server, name, args }: { server: string, name: 
 
 async function fresh(name: string, s: Server, now = false): Promise<Tool[]> {
   const have = lists.get(name)
-  if (!now && have && Date.now() - have.at < FRESH_MS && !await toolsChanged(name, s)) return have.tools
+  const changed = have ? await toolsChanged(name, s) : false
+  if (changed) extras.delete(name)      // what changed may be its resources and prompts too
+  if (!now && have && Date.now() - have.at < FRESH_MS && !changed) return have.tools
   const tools = await ask(name, s)
   if (await servers.get(name)) await keep(name, tools)      // it may have been disconnected meanwhile
   return tools
 }
-/** Whether the server has said notifications/tools/list_changed since its tools were last asked for. Never throws. */
+/** Whether the server has said notifications/tools/list_changed since this was last asked; asking clears it. Never throws. */
 async function toolsChanged(name: string, s: Server): Promise<boolean> {
   try {
     if (s.url) {
-      const http = sites.get(name)?.http as (Http & { toolsDirty?: boolean }) | undefined
-      if (!http?.toolsDirty) return false
+      const http = sites.get(name)?.http as (Http & { takeToolsDirty?: () => boolean }) | undefined
+      if (!http) return false
+      if (typeof http.takeToolsDirty === 'function') return http.takeToolsDirty()
+      if (!http.toolsDirty) return false
       http.toolsDirty = false
       return true
     }
-    if (!pipeEvents) return false
     const e = await call('pipes.events', { name })
-    const said = Array.isArray(e) ? e : Array.isArray(e?.events) ? e.events : []
-    return e?.toolsDirty === true || said.some((m: any) => (m?.method ?? m) === 'notifications/tools/list_changed')
+    return e?.toolsDirty === true
   } catch {
-    if (!s.url) pipeEvents = false
-    return false
+    return false      // perhaps for a moment only: it is asked again next time
   }
 }
 async function keep(name: string, tools: Tool[]): Promise<void> {
@@ -370,16 +409,36 @@ function ask(name: string, s: Server): Promise<Tool[]> {
 // ---- reaching a server
 
 const startTime = (s: Server): number => s.startSeconds === 0 ? 1e9 : s.startSeconds ?? START_SECONDS
-const HELLO = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
+const HELLO = { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
 
+/** Of the settings as they are used, after `${NAME}` is filled in, so that a changed key in .env starts the server again. */
 function configHash(s: Server): string {
   const sorted = (record?: Record<string, string>): Record<string, string> | undefined => record
     ? Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]!]))
     : undefined
-  const config = JSON.stringify([s.command ?? null, s.cwd ?? null, sorted(s.env) ?? null, s.url ?? null, sorted(s.headers) ?? null])
+  const config = JSON.stringify([
+    s.command?.map(expand) ?? null, s.cwd ?? null, sorted(s.env && filled(s.env)) ?? null,
+    s.url ? expand(s.url) : null, sorted(s.headers && filled(s.headers)) ?? null,
+  ])
   return createHash('sha256').update(config).digest('hex')
 }
+let envChecked = false
+/** Once: plugins/servers/.env holds keys, so only its owner may read it. */
+function checkEnvFile(): void {
+  if (envChecked) return
+  const file = join(appDir(), 'plugins/servers/.env')      // throws while appDir() is not known yet
+  envChecked = true
+  try {
+    if (!existsSync(file) || (statSync(file).mode & 0o077) === 0) return
+    chmodSync(file, 0o600)
+    process.stderr.write(`servers: ${file} could be read by others; it is now readable only by you (0600)\n`)
+  } catch (e) {
+    process.stderr.write(`servers: could not check the permissions of plugins/servers/.env: ${(e as Error).message}\n`)
+  }
+}
+try { checkEnvFile() } catch { /* appDir() is not known yet; send() checks */ }
 async function checkConfig(name: string, s: Server): Promise<void> {
+  checkEnvFile()
   const hash = configHash(s)
   let old = configHashes.get(name)
   if (old === undefined) {
@@ -416,6 +475,7 @@ function passCircuit(name: string): void {
   breakers.delete(name)
 }
 function failCircuit(name: string, e: unknown): void {
+  if (stopped().aborted) { const b = breakers.get(name); if (b) b.probing = false; return }      // the caller left; the server did not fail
   const now = Date.now()
   const message = e instanceof Error ? e.message : String(e)
   const breaker = breakers.get(name) ?? { failures: 0, openUntil: 0, probing: false }
@@ -428,7 +488,7 @@ function failCircuit(name: string, e: unknown): void {
 function saveSession(name: string, session: { session?: string, version?: string }): void {
   const previous = sessionWrites.get(name) ?? Promise.resolve()
   const write = previous.catch(() => {}).then(async () => {
-    if (session.session !== undefined || session.version !== undefined) await httpSessions.set(name, session)
+    if (session.session !== undefined || session.version !== undefined) await httpSessions.set(name, { ...session, ...greetings.get(name) })
     else await httpSessions.remove(name)
   }).catch(() => {})
   sessionWrites.set(name, write)
@@ -441,19 +501,30 @@ async function send(name: string, s: Server, method: string, params: object, sec
   if (s.url) {
     const headers = filled(s.headers ?? {})
     const of = JSON.stringify([s.url, headers, !!s.oauth])
-    if (sites.get(name)?.of !== of) {
+    const old = sites.get(name)
+    if (old?.of !== of) {
+      if (old) {      // its headers changed: end the old session before a new one begins
+        sites.delete(name)
+        await old.http.close().catch(() => {})
+        await sessionWrites.get(name)?.catch(() => {})
+      }
+      let lastToken: string | undefined
       const auth = s.oauth ? {
-        getToken: () => getValidToken(name).catch(() => undefined),
+        getToken: async () => (lastToken = await getValidToken(name).catch(() => undefined)),
         onUnauthorized: async () => {
-          const token = await refreshOAuthToken(name).catch(() => undefined)
+          // Only the token the refused request carried is replaced; one that another request has refreshed meanwhile is kept.
+          const token = await refreshOAuthToken(name, lastToken).catch(() => undefined)
           if (!token) throw new Error(`the sign-in for ${name} is missing or has expired. Sign in again: ${command()} login ${name}`)
         },
       } : undefined
-      const initial = await httpSessions.get(name)
-      sites.set(name, {
-        of,
-        http: new Http(expand(s.url), headers, HELLO, auth, initial, (session) => saveSession(name, session)),
+      const kept = await httpSessions.get(name)
+      if (kept?.instructions || kept?.capabilities) greeted(name, kept)
+      const made: Http = new Http(expand(s.url), headers, HELLO, auth, {
+        initial: kept && { ...(kept.session !== undefined ? { session: kept.session } : {}), ...(kept.version !== undefined ? { version: kept.version } : {}) },
+        onSession: (session) => { greeted(name, made as unknown as { instructions?: unknown, capabilities?: unknown }); saveSession(name, session) },
+        onProgress: (text) => { try { piece(text) } catch { /* nobody is listening */ } },
       })
+      sites.set(name, { of, http: made })
     }
     http = sites.get(name)!.http
   }
@@ -534,10 +605,13 @@ async function noServer(name: string): Promise<string> {
 // ---- Liquid apps
 
 const liquid = (): string => process.env.LIQUID ?? Bun.which('liquid') ?? join(homedir(), '.local/bin/liquid')
-/** What `liquid list` tells of. */
+/** What `liquid list` tells of: NAME VERSION STATUS FOLDER, where an app that never started is `my-app  -  new  /path`. */
 function installed(): { name: string, folder: string }[] {
   const out = execFileSync(liquid(), ['list'], { encoding: 'utf8', cwd: homedir() })
-  return out.split('\n').flatMap((l) => { const m = /^(.+?)\s+\d+\s+(?:running|stopped)\s+(.+)$/.exec(l); return m ? [{ name: m[1]!, folder: m[2]! }] : [] })
+  return out.split('\n').flatMap((l) => {
+    const m = /^(\S.*?)\s+(\S+)\s+(\S+)\s+((?:\/|~\/|[A-Za-z]:[\\/]).*?)\s*$/.exec(l)
+    return m && m[1] !== 'NAME' && !m[1]!.startsWith('(') ? [{ name: m[1]!, folder: m[4]!.replace(/^~(?=\/)/, homedir()) }] : []
+  })
 }
 /** What an app says of itself, in one line. */
 function purpose(folder: string): string | undefined {
