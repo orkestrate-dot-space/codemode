@@ -2,9 +2,82 @@
 # The command of the app codemode. It can be linked into a folder on your PATH.
 here=$(dirname -- "$(readlink -f -- "$0")")
 liquid=${LIQUID:-$(command -v liquid || echo "$HOME/.local/bin/liquid")}
-command -v "$liquid" >/dev/null 2>&1 || { echo "codemode runs on Liquid, which was not found. To get it: curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh" >&2; exit 127; }
-# `allow` and `connect --writes` ask the person at this terminal. Codemode runs in the background and has to be told which it is.
-case ${1-} in allow|connect) word=$1; shift; set -- "$word" --terminal "$(tty)" "$@" ;; esac
+subcommand_help() {
+  case $1 in
+    connect)
+      cat <<'EOF'
+usage: codemode connect NAME [options]
+  Liquid app:  codemode connect NAME [--folder DIR]
+  stdio MCP:   codemode connect NAME [--env K=V]... [--cwd DIR] [--] COMMAND...
+  HTTP MCP:    codemode connect NAME --url URL [--oauth] [--header K=V]...
+Options:
+  --folder DIR       the folder of a Liquid app
+  --url URL          an HTTP MCP server (--oauth signs in through the browser)
+  --header K=V       a header for --url (repeatable)
+  --env K=V          an environment variable for a stdio server (repeatable)
+  --cwd DIR          where a stdio server runs
+  --writes           also allow tools that may change something (asks in a terminal)
+  --start-seconds N  how long the server may take to start (default 60)
+EOF
+      ;;
+    disconnect)
+      printf '%s\n' 'usage: codemode disconnect NAME' 'Disconnect a server or app and forget what was allowed for it.'
+      ;;
+    login)
+      printf '%s\n' 'usage: codemode login NAME' 'Sign in again to an --oauth HTTP server.'
+      ;;
+    list)
+      printf '%s\n' 'usage: codemode list' 'List connected servers and tool counts.'
+      ;;
+    apps)
+      printf '%s\n' 'usage: codemode apps' 'List Liquid apps on this machine that can be connected.'
+      ;;
+    allow)
+      printf '%s\n' 'usage: codemode allow SERVER [TOOL...]' 'Allow the named tools, or every tool of SERVER (also ones it gets later). Asks in a real terminal.'
+      ;;
+    deny)
+      printf '%s\n' 'usage: codemode deny SERVER [TOOL...]' 'Deny the named tools, or with no tools reset SERVER to read-only.'
+      ;;
+    doctor)
+      printf '%s\n' 'usage: codemode doctor' 'Check Liquid, Bun on PATH, and whether connected servers answer.'
+      ;;
+    audit)
+      printf '%s\n' 'usage: codemode audit [--limit N] [--server NAME] [--only-blocked]' 'Show recent entries of the append-only policy audit log.'
+      ;;
+    import)
+      printf '%s\n' 'usage: codemode import [--from PATH] [--dry-run]' 'Connect MCP servers found in existing configs as read-only servers.' '--dry-run previews; exits non-zero if nothing connects and there are errors.'
+      ;;
+    discover)
+      printf '%s\n' 'usage: codemode discover [--from PATH]' 'Show MCP servers found in existing configs without connecting them.'
+      ;;
+    search)
+      printf '%s\n' 'usage: codemode search [QUERY] [--server NAME] [--limit N]' 'Search tools, resources and prompts of connected servers.'
+      ;;
+    launch)
+      printf '%s\n' 'usage: codemode launch --code SCRIPT [--args JSON] [--timeoutSeconds S] [--maxCalls N] [--maxOutput N]' 'Start a script in the background and print its runId.'
+      ;;
+    status)
+      printf '%s\n' 'usage: codemode status [--runId ID]' 'Show background runs, or one run record.'
+      ;;
+    cancel)
+      printf '%s\n' 'usage: codemode cancel --runId ID' 'Cancel a running or suspended background script.'
+      ;;
+    suspend)
+      printf '%s\n' 'usage: codemode suspend --runId ID' 'Suspend a running background script to a checkpoint.'
+      ;;
+    resume)
+      printf '%s\n' 'usage: codemode resume --runId ID' 'Resume a suspended background script.'
+      ;;
+    preflight)
+      printf '%s\n' 'usage: codemode preflight --code SCRIPT' "Check a script's tool references and which are blocked without running it."
+      ;;
+    run)
+      printf '%s\n' 'usage: codemode run <file|-> [--args JSON] [--timeout S] [--max-calls N] [--max-output N]'
+      ;;
+  esac
+}
+
+# Help never needs a terminal.
 case ${1-} in
   help|--help|-h)
     if [ "$#" -eq 1 ]; then
@@ -17,11 +90,13 @@ Commands:
   login NAME                 sign in again to an --oauth HTTP server
   list                       list connected servers and tool counts
   apps                       list unconnected Liquid apps on this machine
+  search [QUERY]             search tools, resources and prompts (--server NAME, --limit N)
   allow SERVER [TOOLS...]    allow mutating tools (asks in a real terminal)
   deny SERVER [TOOLS...]     deny tools or reset a server to read-only
   run <file|-> [options]     run a JS/TS script from a file or stdin
   import [--from PATH] [--dry-run]  connect MCP configs as read-only servers (--dry-run previews)
-  doctor                     check Liquid, Bun, and connected servers
+  discover [--from PATH]     list MCP servers found in existing configs (no changes)
+  doctor                     check Liquid, Bun on PATH, and connected servers
   audit                      inspect the append-only policy audit log
   mcp --help                 how to connect codemode to your agent
   load -m "why"              load local edits live
@@ -29,11 +104,29 @@ Commands:
   undo N                     roll back to version N
   launch|status|cancel|suspend|resume|preflight  background scripts and preflight (`codemode app help`)
 
+Shadowed Liquid commands:
+  `list`, `status`, `search`, and `run` above are codemode's, not Liquid's.
+  For Liquid's command use `codemode app <cmd>` (for example `codemode app list`).
+
+Each command accepts --help or -h for its own usage.
 Run `codemode run --help` for script flags, or `codemode app help` for all Liquid/plugin commands.
 EOF
       exit 0
     fi
     ;;
+  connect|disconnect|login|list|apps|allow|deny|doctor|audit|import|discover|search|launch|status|cancel|suspend|resume|preflight|run)
+    case ${2-} in
+      --help|-h)
+        subcommand_help "$1"
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+command -v "$liquid" >/dev/null 2>&1 || { echo "codemode runs on Liquid, which was not found. To get it: curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh" >&2; exit 127; }
+# `allow` and `connect --writes` ask the person at this terminal. Codemode runs in the background and has to be told which it is.
+case ${1-} in allow|connect) word=$1; shift; set -- "$word" --terminal "$(tty)" "$@" ;; esac
+case ${1-} in
   run)
     shift
     case ${1-} in
