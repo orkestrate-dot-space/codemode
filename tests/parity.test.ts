@@ -293,6 +293,7 @@ export const folder = () => ${JSON.stringify(join(tmp, 'data'))}
 export const call = (name, args, opts) => g.call(name, args, opts)
 export const state = () => ({ get: async () => undefined, set: async () => {}, all: async () => [], remove: async () => {} })
 export const stopped = () => new AbortController().signal
+export const piece = () => {}
 `)
     writeNodeModule(app, 'psychoscript', `
 const g = globalThis.__cmScriptTest
