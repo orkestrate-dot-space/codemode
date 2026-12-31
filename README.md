@@ -89,12 +89,11 @@ None is a ceiling. A script stops after 600 seconds and shows 40,000 characters 
 and no time limit of their own. A server has 60 seconds to start; `connect --start-seconds` changes that. Your agent may have a
 time limit of its own for a tool.
 
-## If you used 0.3.3 or older
+## If you used the old npm package
 
-codemode 0.4.0 is a new program. It does not read the settings, imported servers or plugins of the older ones, so connect your
-servers again. The tool `execute` is now `exec`, and scripts call `tools.server.tool(...)`.
+codemode 0.1.0 is a new Liquid app. It does not read the settings, imported servers or plugins of the older npm CLI (`@orkestrate/codemode` 0.3.3), so connect your servers again. The tool `execute` is now `exec`, and scripts call `tools.server.tool(...)`.
 
-The npm package `@orkestrate/codemode` stays at 0.3.3 and keeps working. Its source and guide are under the tag [`v0.3.3`](https://github.com/orkestrate-dot-space/codemode/tree/v0.3.3).
+The npm package `@orkestrate/codemode` stays at 0.3.3 and keeps working. Its command is called `codemode` too, so if you installed it with `npm install -g`, run `npm uninstall -g @orkestrate/codemode` first.
 
 ## License
 
