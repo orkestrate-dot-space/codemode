@@ -35,6 +35,8 @@ You need Linux or Mac, [Git](https://git-scm.com/downloads) and [Bun](https://bu
 curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh -s github.com/orkestrate-dot-space/codemode
 ```
 
+**Already have an old npm `codemode`?** If `command -v codemode` points to the global `@orkestrate/codemode` v0.3.3, run `npm uninstall -g @orkestrate/codemode` first; the two commands clash.
+
 This brings [Liquid](https://github.com/orkestrate-dot-space/liquid) too if you don't have it. If you do,
 `liquid install github.com/orkestrate-dot-space/codemode` is enough. codemode needs Liquid 0.4.0 or newer. To update an older one,
 run [Liquid's install line](https://github.com/orkestrate-dot-space/liquid#install) first.
