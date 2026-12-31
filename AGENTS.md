@@ -49,7 +49,7 @@ Scripts run in Psychoscript, and `health` in `plugins/script/index.ts` runs one 
   (`state/migrate`).
 - **Keep long-lived resources isolated:** Put anything that stays open (a browser, socket, or connection) in a small
   plugin that only holds it, and open it in `start()` (`lifecycle/activate`). For exclusive resources like a port, add
-  `{ "single": true }` to `plugin.json`. For MCP servers, run `./codemode add pipes`.
+  `{ "single": true }` to `plugin.json`. For MCP servers, run `codemode connect NAME -- CMD`.
 - **Stage 0 direct plugin gotchas:** For direct `{ "build", "run" }` plugins, `build` runs in `plugins/<name>/` and
   default `"keep"` is `["."]`. For compiled builds (Cargo/Rust), always set `"keep": ["target/release/<bin>"]` so build
   artifacts aren't copied into `data/programs/<hash>/`. Use `appDir()` (from `initialize`) to read files outside

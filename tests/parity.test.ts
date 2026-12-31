@@ -102,27 +102,85 @@ test('codemode CLI runs script from stdin via `codemode run -` and supports doct
   }
 })
 
-test('import config fixtures parse Claude/OpenCode/omp shapes cleanly', () => {
+const writeNodeModule = (root: string, name: string, source: string): void => {
+  const dir = join(root, 'node_modules', name)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'index.js'), source)
+}
+
+test('import discovery parses real Claude/OpenCode/VS Code configs and dry-run import skips problems', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'cm-imp-'))
   try {
-    const claudeFile = join(tmp, '.mcp.json')
-    writeFileSync(claudeFile, JSON.stringify({
+    const app = join(tmp, 'app')
+    const configs = join(tmp, 'configs')
+    mkdirSync(join(app, 'plugins/import'), { recursive: true })
+    mkdirSync(join(configs, '.vscode'), { recursive: true })
+    writeFileSync(join(app, 'plugins/import/index.ts'), readFileSync(join(import.meta.dir, '..', 'plugins/import/index.ts'), 'utf8'))
+
+    writeFileSync(join(configs, '.mcp.json'), JSON.stringify({
       mcpServers: {
         'my-fs': { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'] },
+        'ready-one': { command: 'bun', args: ['server.js'] },
+        'needs-key': { command: 'node', args: ['x.js'], env: { TOKEN: '${input:token}' } },
+        'off': { command: 'echo', disabled: true },
       },
     }))
-    const ocFile = join(tmp, 'opencode.json')
-    mkdirSync(tmp, { recursive: true })
-    writeFileSync(ocFile, JSON.stringify({
-      mcp: {
-        remote_api: { type: 'remote', url: 'https://example.com/mcp', enabled: true },
-        disabled_one: { type: 'local', command: ['echo'], enabled: false },
+    writeFileSync(join(configs, 'opencode.json'), `{
+  // comments are accepted in OpenCode config
+  "mcp": {
+    "remote-api": { "type": "remote", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer \${input:key}" } },
+    "local-off": { "type": "local", "command": ["echo"], "enabled": false }
+  }
+}`)
+    writeFileSync(join(configs, '.vscode/mcp.json'), JSON.stringify({
+      servers: {
+        'my-fs': { type: 'stdio', command: 'other-cmd', args: [] },
       },
     }))
-    // Direct JSON sanity check on expected input fixture files
-    expect(JSON.parse(readFileSync(claudeFile, 'utf8')).mcpServers['my-fs'].command).toBe('npx')
-    expect(JSON.parse(readFileSync(ocFile, 'utf8')).mcp.disabled_one.enabled).toBe(false)
+
+    const state = {
+      calls: [] as { name: string, args: any }[],
+      call: async (name: string, args: any) => {
+        state.calls.push({ name, args })
+        if (name === 'servers.offers') return []
+        if (name === 'servers.connect') return 'connected ready_one'
+        throw new Error(`unexpected call ${name}`)
+      },
+    }
+    ;(globalThis as any).__cmImportTest = state
+    writeNodeModule(app, 'liquid', `
+const g = globalThis.__cmImportTest
+export const call = (name, args, opts) => g.call(name, args, opts)
+`)
+    const discovery = await import(join(app, 'plugins/import/index.ts'))
+
+    const out = await discovery.discover({ from: configs })
+    expect(out).toContain('Scanned 3 config files:')
+    expect(out).toContain('ready_one (from "ready-one")  stdio  ready')
+    expect(out).toContain('needs_key (from "needs-key")  stdio  unresolved')
+    expect(out).toContain('remote_api (from "remote-api")  http  unresolved')
+    expect(out).toContain('my_fs (from "my-fs")  stdio  collision')
+    expect(out).not.toContain('local_off')
+    expect(out).not.toContain('  off  ')
+    expect(out).toContain('unresolved placeholder ${input:token} in env.TOKEN')
+    expect(out).toContain('unresolved placeholder ${input:key} in headers.Authorization')
+    expect(out).toContain('Name collisions:')
+    expect(out).toContain('my_fs: "my-fs" in')
+
+    const dry = await discovery.importConfig({ from: configs, dryRun: true })
+    expect(dry).toContain('Import dry run: would connect 1, skipped 4, failed 0.')
+    expect(dry).toContain('Would connect:')
+    expect(dry).toContain('ready_one  stdio')
+    expect(state.calls.map((c) => c.name)).toEqual(['servers.offers'])
+
+    state.calls.length = 0
+    const real = await discovery.importConfig({ from: configs })
+    expect(real).toContain('Import: connected 1, skipped 4, failed 0.')
+    expect(real).toContain('connected ready_one')
+    expect(real).toContain('Skipped:')
+    expect(state.calls.find((c) => c.name === 'servers.connect')?.args).toEqual({ name: 'ready_one', command: ['bun', 'server.js'] })
   } finally {
+    delete (globalThis as any).__cmImportTest
     rmSync(tmp, { recursive: true, force: true })
   }
 })
@@ -183,21 +241,90 @@ test('Http resumes initial session without initialize, falls back on 404, and cl
   }
 })
 
-test('script loader rejects sdk/ imports, supports lib/ helpers, and preflight scans templates + lib/ modules', () => {
-  const scriptSrc = readFileSync(join(import.meta.dir, '..', 'plugins/script/index.ts'), 'utf8')
-  expect(scriptSrc).not.toContain("call('servers.sdk'")
-  expect(scriptSrc).not.toContain('sdk/${o.name}/${t.as}')
-  expect(scriptSrc).toContain('Only local lib/<name> modules are available.')
-  expect(scriptSrc).toContain('stripCommentsAndStrings(expr)')
-  expect(scriptSrc).toContain('collectCodeSources(code)')
+test('script loader loads lib/ helpers, rejects sdk/ imports, and preflight scans templates + lib/ modules', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'cm-script-'))
+  try {
+    const app = join(tmp, 'app')
+    mkdirSync(join(app, 'plugins/script'), { recursive: true })
+    mkdirSync(join(app, 'lib'), { recursive: true })
+    writeFileSync(join(app, 'plugins/script/index.ts'), readFileSync(join(import.meta.dir, '..', 'plugins/script/index.ts'), 'utf8'))
+    writeFileSync(join(app, 'lib/base.ts'), `export const suffix = '!'\n`)
+    writeFileSync(join(app, 'lib/checks.ts'), `import { suffix } from 'lib/base'
+export const amount = 2
+export async function look() {
+  return (await tools.crm.list_customers()) + suffix
+}
+`)
 
-  const catalogSrc = readFileSync(join(import.meta.dir, '..', 'plugins/catalog/index.ts'), 'utf8')
-  expect(catalogSrc).toContain("s.why!.replace(/[\\r\\n]+/g, ' ')")
+    const offers = [{
+      name: 'crm',
+      tools: [
+        { as: 'list_customers', id: 'list_customers', annotations: { readOnlyHint: true } },
+        { as: 'delete_customer', id: 'delete_customer' },
+      ],
+    }]
+    const state = {
+      calls: [] as { name: string, args: any }[],
+      executed: [] as string[],
+      call: async (name: string, args: any) => {
+        state.calls.push({ name, args })
+        if (name === 'servers.offers') return offers
+        if (name === 'policy.judge') {
+          return (args.tools as any[]).map((t) => ({ name: t.name, as: t.as, blocked: !t.reads }))
+        }
+        throw new Error(`unexpected call ${name}`)
+      },
+      onExecute: async (code: string) => {
+        state.executed.push(code)
+        return { ok: true, value: 'stub-ran' }
+      },
+    }
+    ;(globalThis as any).__cmScriptTest = state
+    writeNodeModule(app, 'liquid', `
+const g = globalThis.__cmScriptTest
+export const appDir = () => ${JSON.stringify(app)}
+export const folder = () => ${JSON.stringify(join(tmp, 'data'))}
+export const call = (name, args, opts) => g.call(name, args, opts)
+export const state = () => ({ get: async () => undefined, set: async () => {}, all: async () => [], remove: async () => {} })
+export const stopped = () => new AbortController().signal
+`)
+    writeNodeModule(app, 'psychoscript', `
+const g = globalThis.__cmScriptTest
+export const Host = {}
+export const Runtime = { make: () => ({ execute: async (code) => g.onExecute(code) }) }
+`)
+    const script = await import(join(app, 'plugins/script/index.ts'))
 
-  const serversSrc = readFileSync(join(import.meta.dir, '..', 'plugins/servers/index.ts'), 'utf8')
-  expect(serversSrc).not.toContain('export async function sdks(')
-  expect(serversSrc).not.toContain('export async function sdk(')
-  expect(serversSrc).toContain('await fresh(name, s, true)')
+    const plan = await script.preflight({ code: [
+      "import { look, amount } from 'lib/checks'",
+      "// tools.crm.ignored_in_comment()",
+      "const text = 'tools.crm.ignored_in_string'",
+      "return [await look(), await tools.crm.delete_customer({ id: 1 }), amount, text]",
+    ].join('\n') })
+    expect(plan.referenced).toEqual(['crm.delete_customer', 'crm.list_customers'])
+    expect(plan.blocked).toEqual(['crm.delete_customer'])
+    expect(plan.allowCommands).toEqual([`${app}/codemode allow crm delete_customer`])
+    const judged = state.calls.find((c) => c.name === 'policy.judge')
+    expect(judged?.args.server).toBe('crm')
+    expect(judged?.args.tools).toMatchObject([
+      { name: 'list_customers', as: 'list_customers', reads: true },
+      { name: 'delete_customer', as: 'delete_customer', reads: false },
+    ])
+
+    expect(await script.exec({ code: "import { look, amount } from 'lib/checks'\nreturn [await look(), amount]" })).toBe('stub-ran')
+    const generated = state.executed.at(-1)!
+    expect(generated).toContain('const suffix = "!"')
+    expect(generated).toContain('async function look()')
+    expect(generated).toContain('const amount = 2;')
+    expect(generated).toContain('const { look, amount } = __mod_')
+    expect(generated).not.toContain("from 'lib/checks'")
+
+    await expect(script.exec({ code: "import x from 'sdk/crm/foo'\nreturn x" })).rejects.toThrow('Only local lib/<name> modules are available.')
+    await expect(script.exec({ code: "import x from 'lib/missing'\nreturn x" })).rejects.toThrow('There is no module "lib/missing". Available lib/ modules: lib/base, lib/checks.')
+  } finally {
+    delete (globalThis as any).__cmScriptTest
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })
 
 test('codemode help is curated and codemode run --help prints usage without invoking Liquid', () => {

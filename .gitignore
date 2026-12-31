@@ -1,3 +1,4 @@
 .env
 .liquid/
 node_modules/
+.worktrees/
