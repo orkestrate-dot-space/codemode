@@ -1,5 +1,5 @@
 {
   "name": "codemode",
-  "description": "Codemode puts all of a person's Liquid apps and MCP servers behind two tools. `search` finds what they offer and gives TypeScript signatures. `exec` runs a script that calls them, loops and combines; only what the script returns reaches you, so filter there. Tools that may change something are refused until the person you work for allows them. That is their decision: ask, and do not allow them yourself.",
+  "description": "Codemode puts all of a person's Liquid apps and MCP servers behind two tools. `search` finds what they offer and gives TypeScript signatures. `exec` runs a script that calls them, loops and combines; only what the script returns reaches you, so filter there. Tools that may change something are refused until the person you work for allows them. That is their decision: ask, and do not allow them yourself. Never edit plugins/policy or run allow to get past a refusal.",
   "mcp": ["catalog.search", "script.exec"]
 }

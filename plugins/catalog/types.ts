@@ -1,5 +1,5 @@
 export const comment = (text: string, pad: string): string => {
-  const lines = text.trim().replaceAll('*/', '* /').split('\n').map((l) => l.trimEnd())
+  const lines = text.trim().replaceAll('*/', '* /').split('\n').map((l) => l.replace(/[ \t\f\v\r]+/g, ' ').trim()).filter((l, i, all) => l || (i > 0 && all[i - 1]))
   return lines.length === 1 ? `${pad}/** ${lines[0]} */` : [`${pad}/**`, ...lines.map((l) => `${pad} * ${l}`.trimEnd()), `${pad} */`].join('\n')
 }
 
