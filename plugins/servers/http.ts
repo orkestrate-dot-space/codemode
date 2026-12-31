@@ -17,6 +17,8 @@ export interface HttpOptions {
   onSession?: (s: HttpSession) => void
   /** Given a short line for each notifications/progress or notifications/message that comes while a request waits. */
   onProgress?: (text: string) => void
+  /** Forwards server-initiated elicitation/create requests to the connected MCP client when supported. */
+  onElicit?: (params: Record<string, unknown>) => Promise<{ result?: any, error?: any, unsupported?: boolean, why?: string }>
   /** How long initialize may take, in seconds; 60 when not given. */
   startSeconds?: number
 }
@@ -29,6 +31,7 @@ export class Http {
   // Not named onSession or notify, to keep it apart from the options and the methods.
   private sessionChanged?: (s: HttpSession) => void
   private onProgress?: (text: string) => void
+  private onElicit?: (params: Record<string, unknown>) => Promise<{ result?: any, error?: any, unsupported?: boolean, why?: string }>
   private startSeconds?: number
   /** The GET stream on which the server may send messages outside any request, while it is open. */
   private listening?: AbortController
@@ -49,11 +52,12 @@ export class Http {
     onSession?: (s: HttpSession) => void,
   ) {
     let start: HttpSession | undefined
-    if (initial && ('initial' in initial || 'onSession' in initial || 'onProgress' in initial || 'startSeconds' in initial)) {
+    if (initial && ('initial' in initial || 'onSession' in initial || 'onProgress' in initial || 'onElicit' in initial || 'startSeconds' in initial)) {
       const options = initial as HttpOptions
       start = options.initial
       this.sessionChanged = onSession ?? options.onSession
       this.onProgress = options.onProgress
+      this.onElicit = options.onElicit
       this.startSeconds = options.startSeconds
     } else {
       start = initial as HttpSession | undefined
@@ -302,6 +306,20 @@ export class Http {
     if (m.id === undefined || m.id === null) return this.heard(m as { method: string, params?: any })
     const method = m.method!
     if (method === 'ping') return void this.send({ id: m.id, result: {} })
+    if (method === 'elicitation/create' && this.onElicit) {
+      const onElicit = this.onElicit
+      void (async () => {
+        try {
+          const r = await onElicit(m.params ?? {})
+          if (r && !r.unsupported && (r.result !== undefined || r.error !== undefined)) {
+            return void this.send(r.error ? { id: m.id, error: r.error } : { id: m.id, result: r.result })
+          }
+        } catch { /* fall through to -32601 */ }
+        const message = `codemode does not support interactive ${method} inside sandboxed scripts: there is no person or model to answer it. Connect the server directly to a client that offers it if you need it`
+        void this.send({ id: m.id, error: { code: -32601, message } })
+      })()
+      return
+    }
     const message = method === 'elicitation/create' || method === 'sampling/createMessage'
       ? `codemode does not support interactive ${method} inside sandboxed scripts: there is no person or model to answer it. Connect the server directly to a client that offers it if you need it`
       : `this client does not offer ${method}`

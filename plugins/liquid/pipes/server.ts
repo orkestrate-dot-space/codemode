@@ -4,7 +4,7 @@
 //
 // Any change in this folder closes every process, so what can be anywhere else should be.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { stopped } from 'liquid'
+import { call, stopped } from 'liquid'
 
 /** A message to send before anyone else may use the process. With `seconds` it is a request, and its answer is waited for. */
 interface First { method: string, params?: unknown, seconds?: number }
@@ -215,12 +215,30 @@ function hear(h: Held, line: string): void {
   if (typeof m !== 'object' || m === null) return
   if (!m.method) return h.waiting.get(m.id)?.(m)
   if (typeof m.method !== 'string') return
-  // A request from the process to us: a ping is answered, anything else is refused.
-  if (m.id !== undefined) return say(h, m.method === 'ping' ? { id: m.id, result: {} } : { id: m.id, error: { code: -32601, message: refusal(m.method) } })
+  // A request from the process to us: ping is answered, elicitation/create is relayed to the MCP client when supported.
+  if (m.id !== undefined) {
+    if (m.method === 'ping') return say(h, { id: m.id, result: {} })
+    if (m.method === 'elicitation/create') {
+      void relayElicit(h, m.id, m.params ?? {})
+      return
+    }
+    return say(h, { id: m.id, error: { code: -32601, message: refusal(m.method) } })
+  }
   // A notification, such as progress or a log message, even in the middle of a request: kept, never matched to an answer.
   h.heard.push({ seq: ++h.seq, method: m.method, ...(m.params !== undefined ? { params: m.params } : {}) })
   if (h.heard.length > KEEP) h.heard.splice(0, h.heard.length - KEEP)
   if (m.method === 'notifications/tools/list_changed') h.toolsDirty = true
+}
+
+async function relayElicit(h: Held, id: number | string, params: Record<string, unknown>): Promise<void> {
+  try {
+    const r: any = await call('agents.elicit', { params })
+    if (r && !r.unsupported && (r.result !== undefined || r.error !== undefined)) {
+      if (!h.closed) say(h, r.error ? { id, error: r.error } : { id, result: r.result })
+      return
+    }
+  } catch { /* fall through to clear -32601 refusal */ }
+  if (!h.closed) say(h, { id, error: { code: -32601, message: refusal('elicitation/create') } })
 }
 
 function refusal(method: string): string {

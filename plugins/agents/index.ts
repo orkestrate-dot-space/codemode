@@ -1,14 +1,23 @@
 // Tells agents what is connected before they search: the description of `search` names it. Many agent apps show their agent a tool only
 // when its description fits what it looks for, and without this nothing would say that openswarm is behind codemode.
 // Also passes on the resources and prompts of the connected servers, each named after its server.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { appDir, call, piece } from 'liquid'
+import { appDir, call, piece, pieces, stopped } from 'liquid'
 
 interface Offer { name: string, about?: string, tools: { as: string }[], resources?: unknown, prompts?: unknown }
 
 /** What each agent was last told: the tools of every server, so a change in any of them is heard. Oldest first. */
 const told = new Map<string, string>()
+/** What each agent said in initialize it can do (e.g. elicitation). */
+const clientCaps = new Map<string, Record<string, any>>()
+/** In-flight exec calls whose agent can receive raw server-to-client requests (elicitation/create) via piece(). */
+const activeEmitters = new Map<string, { count: number, emit: (v: any) => void }>()
+/** Pending elicitation/create requests awaiting the MCP client's JSON-RPC response. */
+const pendingElicits = new Map<string, { resolve: (m: any) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout> }>()
+let elicitSeq = 0
+const ELICIT_MS = 5 * 60_000
 const TOLD = 64           // agents remembered; the oldest are forgotten
 const CHECK_MS = 1_000    // how often an agent's other messages may look at what is connected
 
@@ -24,9 +33,28 @@ class Bad extends Error {}
 
 /** Every message of an agent comes through here. Liquid answers those for which this gives nothing. */
 export async function message({ agent, message: m }: { agent: string, message: any }) {
-  if (m.method === 'initialize') return { result: hello(m.params) }
+  // Response from the MCP client to a server-initiated request we sent (e.g. elicitation/create).
+  if (!m.method && m.id !== undefined) {
+    const key = String(m.id)
+    const waiter = pendingElicits.get(key)
+    if (waiter) {
+      clearTimeout(waiter.timer)
+      pendingElicits.delete(key)
+      waiter.resolve(m)
+    }
+    return
+  }
+  if (m.method === 'initialize') {
+    clientCaps.delete(agent)
+    clientCaps.set(agent, m.params?.capabilities && typeof m.params.capabilities === 'object' ? m.params.capabilities : {})
+    while (clientCaps.size > TOLD) clientCaps.delete(clientCaps.keys().next().value!)
+    return { result: hello(m.params) }
+  }
   const passed = await pass(m)
   if (passed) return passed
+  if (m.method === 'tools/call' && m.params?.name === 'exec' && clientCaps.get(agent)?.elicitation) {
+    return runExecWithElicit(agent, m.params)
+  }
   if (m.method !== 'tools/list') {
     if (!told.has(agent)) return
     const now = await connected(m.method !== 'tools/call')
@@ -43,6 +71,81 @@ export async function message({ agent, message: m }: { agent: string, message: a
     inputSchema: t.input,
     ...(t.readOnly ? { annotations: { readOnlyHint: true } } : {}),
   })) } }
+}
+
+/**
+ * Runs `script.exec` inside `agents.message` when the MCP client advertised `elicitation`, so `piece()` stays live on the
+ * wire and upstream `elicitation/create` requests can round-trip to the user mid-script.
+ */
+async function runExecWithElicit(agent: string, params: any) {
+  const token = params?._meta?.progressToken
+  const snap = AsyncLocalStorage.snapshot()
+  const emit = (v: any) => snap(() => piece(v))
+  const entry = activeEmitters.get(agent) ?? { count: 0, emit }
+  entry.count += 1
+  entry.emit = emit
+  activeEmitters.set(agent, entry)
+  let progress = 0
+  try {
+    const gen = pieces('script.exec', params?.arguments ?? {}, { from: agent })
+    let step = await gen.next()
+    while (!step.done) {
+      if (token !== undefined && token !== null) {
+        piece({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: ++progress, message: String(step.value) } })
+      }
+      step = await gen.next()
+    }
+    const value = step.value
+    return { result: { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }], isError: false } }
+  } catch (e) {
+    return { result: { content: [{ type: 'text', text: (e as Error)?.message ?? String(e) }], isError: true } }
+  } finally {
+    const cur = activeEmitters.get(agent)
+    if (cur) {
+      cur.count -= 1
+      if (cur.count <= 0) activeEmitters.delete(agent)
+    }
+  }
+}
+
+/**
+ * Forwards an MCP `elicitation/create` request to the connected MCP client that advertised `capabilities.elicitation`.
+ * Returns `{ result }` / `{ error }` from the client, or `{ unsupported: true, why }` when no eligible client is listening.
+ */
+export async function elicit({ agent, params }: { agent?: string, params: Record<string, unknown> }) {
+  const target = agent && activeEmitters.has(agent) ? agent
+    : activeEmitters.size === 1 ? activeEmitters.keys().next().value
+    : undefined
+  if (!target || !clientCaps.get(target)?.elicitation) {
+    return { unsupported: true, why: 'the connected MCP client does not advertise elicitation support (or this is a headless CLI run)' }
+  }
+  const emitter = activeEmitters.get(target)!
+  const id = `elicit-${++elicitSeq}`
+  const signal = stopped()
+  try {
+    const resp = await new Promise<any>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        pendingElicits.delete(id)
+        reject(new Error('elicitation cancelled'))
+      }
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort)
+        pendingElicits.delete(id)
+        reject(new Error('elicitation timed out after 5 minutes'))
+      }, ELICIT_MS)
+      signal.addEventListener('abort', onAbort, { once: true })
+      pendingElicits.set(id, {
+        timer,
+        resolve: (m) => { signal.removeEventListener('abort', onAbort); resolve(m) },
+        reject: (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
+      })
+      emitter.emit({ jsonrpc: '2.0', id, method: 'elicitation/create', params: params ?? {} })
+    })
+    return resp.error ? { error: resp.error } : { result: resp.result ?? {} }
+  } catch (e) {
+    return { error: { code: INTERNAL, message: (e as Error).message } }
+  }
 }
 
 /** What codemode answers to initialize: the version the agent asked for when it is known, and all that it offers. */

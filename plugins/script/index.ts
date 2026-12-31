@@ -1178,6 +1178,15 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
       },
     }),
     search: Host.fn(([query, options]) => call('catalog.search', searchInput(query, options)), { type: 'async', idempotent: true }),
+    elicit: Host.fn(async ([params]) => {
+      if (!params || typeof params !== 'object' || Array.isArray(params)) {
+        throw Host.fail('WrongInput', 'elicit takes { message, requestedSchema } (or URL-mode params)')
+      }
+      const r: any = await call('agents.elicit', { params })
+      if (r?.unsupported) throw Host.fail('Unsupported', r.why ?? 'the connected MCP client does not advertise elicitation support')
+      if (r?.error) throw Host.fail('ElicitError', r.error.message ?? JSON.stringify(r.error))
+      return r?.result ?? {}
+    }, { type: 'async' }),
     sleep: Host.fn(([ms], { signal }) => sleepMs(Number(ms), signal), { type: 'async', idempotent: true }),
     sliceResult: Host.fn(([id, offset = 0, length = 8000]) => {
       if (typeof id !== 'string' || !SPILL_ID.test(id)) {

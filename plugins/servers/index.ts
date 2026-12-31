@@ -523,6 +523,7 @@ async function send(name: string, s: Server, method: string, params: object, sec
         initial: kept && { ...(kept.session !== undefined ? { session: kept.session } : {}), ...(kept.version !== undefined ? { version: kept.version } : {}) },
         onSession: (session) => { greeted(name, made as unknown as { instructions?: unknown, capabilities?: unknown }); saveSession(name, session) },
         onProgress: (text) => { try { piece(text) } catch { /* nobody is listening */ } },
+        onElicit: (params) => call('agents.elicit', { params }),
       })
       sites.set(name, { of, http: made })
     }

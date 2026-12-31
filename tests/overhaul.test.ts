@@ -49,6 +49,8 @@ const g = globalThis.__cmAgentsTest
 export const appDir = () => ${JSON.stringify(app)}
 export const call = (name, args) => g.call(name, args)
 export const piece = () => {}
+export const pieces = () => {}
+export const stopped = () => new AbortController().signal
 `)
   const agents = await import(join(app, 'plugins/agents/index.ts'))
 
@@ -149,7 +151,7 @@ rl.on('line', (line) => {
 })
 `)
   cpSync(join(ROOT, 'plugins/liquid/pipes'), join(app, 'plugins/liquid/pipes'), { recursive: true })
-  writeFakeLiquid(app, `export const stopped = () => new AbortController().signal`)
+  writeFakeLiquid(app, `export const stopped = () => new AbortController().signal; export const call = async () => ({ unsupported: true })`)
   const pipes = await import(join(app, 'plugins/liquid/pipes/server.ts'))
   try {
     await pipes.open({
@@ -203,4 +205,49 @@ test('codemode subcommand --help exits 0 without requiring Liquid', () => {
     expect(r.status).toBe(0)
     expect(r.stdout.trim().length).toBeGreaterThan(0)
   }
+})
+
+test('agents.elicit relays elicitation/create round-trip during active exec and falls back cleanly without capability', async () => {
+  const app = tempDir('cm-elicit-')
+  cpSync(join(ROOT, 'liquid.json'), join(app, 'liquid.json'))
+  cpSync(join(ROOT, 'plugins/agents'), join(app, 'plugins/agents'), { recursive: true })
+  const emitted: any[] = []
+  let elicitReply: any
+  ;(globalThis as any).__cmElicitTest = {
+    piece: (m: any) => emitted.push(m),
+    call: async () => [],
+    pieces: async function* () {
+      elicitReply = await agents.elicit({
+        agent: 'ui-client',
+        params: { message: 'Approve?', requestedSchema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+      })
+      yield 'working'
+      return JSON.stringify(elicitReply)
+    },
+  }
+  writeFakeLiquid(app, `
+const g = globalThis.__cmElicitTest
+export const appDir = () => ${JSON.stringify(app)}
+export const call = (name, args) => g.call(name, args)
+export const piece = (m) => g.piece(m)
+export const pieces = (name, args, how) => g.pieces(name, args, how)
+export const stopped = () => new AbortController().signal
+`)
+  const agents = await import(join(app, 'plugins/agents/index.ts'))
+
+  // Without capability -> unsupported
+  await agents.message({ agent: 'headless', message: { method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {} } } })
+  expect((await agents.elicit({ agent: 'headless', params: { message: 'hi' } })).unsupported).toBe(true)
+
+  // With capability -> full round-trip
+  await agents.message({ agent: 'ui-client', message: { method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: { elicitation: {} } } } })
+  const execPromise = agents.message({ agent: 'ui-client', message: { method: 'tools/call', params: { name: 'exec', arguments: { code: 'return 1' } } } })
+  await new Promise((r) => setTimeout(r, 20))
+  const req = emitted.find((m) => m.method === 'elicitation/create')
+  expect(req).toBeDefined()
+  expect(req.params.message).toBe('Approve?')
+  await agents.message({ agent: 'ui-client', message: { id: req.id, result: { action: 'accept', content: { ok: true } } } })
+  const execRes = await execPromise
+  expect(execRes.result.isError).toBe(false)
+  expect(JSON.parse(execRes.result.content[0].text)).toEqual({ result: { action: 'accept', content: { ok: true } } })
 })
