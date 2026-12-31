@@ -9,7 +9,9 @@ import {
 import { join } from 'node:path'
 import { folder } from 'liquid'
 
-const HELLO = { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
+/** The MCP protocol version codemode asks for, here and in index.ts. */
+export const PROTOCOL_VERSION = '2025-11-25'
+const HELLO = { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'codemode', version: '1' } }
 
 export interface OAuthChallenge {
   resourceMetadata?: string
@@ -94,15 +96,56 @@ const canonical = (url: string): string => {
   return u.href
 }
 
-async function fetchJson(url: string, headers: Record<string, string>, seconds = 20): Promise<any | undefined> {
+const isLoopback = (host: string): boolean => {
+  const h = host.replace(/^\[|\]$/g, '').toLowerCase()
+  return h === 'localhost' || h.endsWith('.localhost') || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h)
+}
+/** OAuth over plain HTTP only on this computer: anywhere else, a token or code would cross the network in the clear. */
+function requireSecure(url: string, what: string): URL {
+  const u = new URL(url)
+  if (u.protocol === 'https:' || (u.protocol === 'http:' && isLoopback(u.hostname))) return u
+  throw new Error(`the OAuth ${what} ${u.origin} must use https://`)
+}
+const sameOrigin = (a: string, b: string): boolean => {
+  try { return new URL(a).origin === new URL(b).origin } catch { return false }
+}
+/** The registrable part of a host, roughly: example.com for auth.example.com, and example.co.uk for a.example.co.uk. */
+function site(host: string): string {
+  const h = host.toLowerCase()
+  if (isLoopback(h) || /^[\d.]+$/.test(h) || h.includes(':')) return h
+  const labels = h.split('.')
+  const n = labels.length >= 3 && labels.at(-1)!.length === 2 && labels.at(-2)!.length <= 3 ? 3 : 2
+  return labels.slice(-n).join('.')
+}
+const sameSite = (a: URL, b: URL): boolean => a.protocol === b.protocol && site(a.hostname) === site(b.hostname)
+const trimSlash = (s: string): string => s.replace(/\/+$/, '')
+
+/** Custom headers, which may hold a key, go only to the origin they were given for. */
+const headersFor = (target: string, origin: string, headers: Record<string, string>): Record<string, string> =>
+  sameOrigin(target, origin) ? headers : {}
+
+/** GETs JSON, following up to three redirects by hand: each must be secure, and loses the custom headers once it leaves `origin`. */
+async function fetchJson(url: string, headers: Record<string, string>, origin: string, seconds = 20): Promise<any | undefined> {
   try {
-    const r = await fetch(url, {
-      method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(seconds * 1000), timeout: false,
-      headers: { ...headers, accept: 'application/json' },
-    } as RequestInit)
-    if (!r.ok) { await r.body?.cancel().catch(() => {}); return undefined }
-    const text = await r.text()
-    try { return JSON.parse(text) } catch { return undefined }
+    let at = url
+    for (let hops = 0; hops <= 3; hops++) {
+      requireSecure(at, 'metadata address')
+      const r = await fetch(at, {
+        method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(seconds * 1000), timeout: false,
+        headers: { ...headersFor(at, origin, headers), accept: 'application/json' },
+      } as RequestInit)
+      if (r.status >= 300 && r.status < 400) {
+        await r.body?.cancel().catch(() => {})
+        const location = r.headers.get('location')
+        if (!location) return undefined
+        at = new URL(location, at).href
+        continue
+      }
+      if (!r.ok) { await r.body?.cancel().catch(() => {}); return undefined }
+      const text = await r.text()
+      try { return JSON.parse(text) } catch { return undefined }
+    }
+    return undefined
   } catch { return undefined }
 }
 
@@ -149,6 +192,7 @@ export async function discoverOAuth(
   const url = typeof urlOrOptions === 'string' ? urlOrOptions : urlOrOptions.url
   const custom = typeof urlOrOptions === 'string' ? headers : urlOrOptions.headers ?? {}
   if (!url) throw new Error('OAuth discovery needs the address of the MCP server')
+  requireSecure(url, 'MCP server')
   const resource = canonical(url)
   const challenge = await probeChallenge(url, custom)
 
@@ -164,7 +208,7 @@ export async function discoverOAuth(
   let prm: any
   let resourceMetadataUrl: string | undefined
   for (const candidate of [...new Set(candidates)]) {
-    const got = await fetchJson(candidate, custom)
+    const got = await fetchJson(candidate, custom, url)
     if (got && typeof got === 'object') { prm = got; resourceMetadataUrl = candidate; break }
   }
   if (!prm) {
@@ -176,15 +220,31 @@ export async function discoverOAuth(
     ? servers[0]
     : new URL(url).origin
 
+  const issuerUrl = requireSecure(issuer, 'authorization server')
   let meta: any
   for (const candidate of authorizationServerCandidates(issuer)) {
-    const got = await fetchJson(candidate, custom)
+    const got = await fetchJson(candidate, custom, url)
     if (got && typeof got === 'object') { meta = got; break }
   }
   if (!meta) throw new Error(`could not find OAuth authorization server metadata for ${issuer}`)
   if (typeof meta.authorization_endpoint !== 'string' || typeof meta.token_endpoint !== 'string') {
     throw new Error(`the OAuth authorization server metadata for ${issuer} has no authorization_endpoint or token_endpoint`)
   }
+  // RFC 8414 section 3.3: the metadata must be of the issuer it was looked up for.
+  if (typeof meta.issuer === 'string' && meta.issuer && trimSlash(meta.issuer) !== trimSlash(issuer)) {
+    throw new Error(`the OAuth metadata found for ${issuer} says it is of ${meta.issuer}`)
+  }
+  // Its endpoints may be on another host of the issuer's site (auth.example.com, api.example.com), but not elsewhere.
+  const endpoint = (value: string, what: string): string => {
+    const u = requireSecure(new URL(value, issuer).href, what)
+    if (!sameSite(u, issuerUrl)) throw new Error(`the OAuth ${what} ${u.origin} is not on the site of its issuer ${issuerUrl.origin}`)
+    return u.href
+  }
+  const authorizationEndpoint = endpoint(meta.authorization_endpoint, 'authorization endpoint')
+  const tokenEndpoint = endpoint(meta.token_endpoint, 'token endpoint')
+  const registrationEndpoint = typeof meta.registration_endpoint === 'string'
+    ? endpoint(meta.registration_endpoint, 'registration endpoint')
+    : undefined
   const methods: unknown = meta.code_challenge_methods_supported
   if (Array.isArray(methods) && !methods.includes('S256')) {
     throw new Error(`the OAuth authorization server for ${issuer} does not support PKCE S256`)
@@ -202,15 +262,20 @@ export async function discoverOAuth(
     ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
     resourceMetadata: prm,
     issuer: typeof meta.issuer === 'string' && meta.issuer ? meta.issuer : issuer,
-    authorizationEndpoint: new URL(meta.authorization_endpoint, issuer).href,
-    tokenEndpoint: new URL(meta.token_endpoint, issuer).href,
-    ...(typeof meta.registration_endpoint === 'string'
-      ? { registrationEndpoint: new URL(meta.registration_endpoint, issuer).href }
-      : {}),
+    authorizationEndpoint,
+    tokenEndpoint,
+    ...(registrationEndpoint ? { registrationEndpoint } : {}),
     ...(scope ? { scope } : {}),
     scopesSupported,
     authorizationServerMetadata: meta,
   }
+}
+
+/** A POST to an OAuth endpoint carries a code or a secret, so a redirect of it is not followed. */
+async function refuseRedirect(r: Response, what: string): Promise<void> {
+  if (r.status < 300 || r.status >= 400) return
+  await r.body?.cancel().catch(() => {})
+  throw new Error(`the OAuth ${what} answered ${r.status}, a redirect to ${r.headers.get('location') ?? 'nowhere'}, which is not followed`)
 }
 
 async function registerClient(discovery: OAuthDiscovery, redirectUri: string): Promise<{ clientId: string, clientSecret?: string }> {
@@ -229,6 +294,7 @@ async function registerClient(discovery: OAuthDiscovery, redirectUri: string): P
       ...(discovery.scope ? { scope: discovery.scope } : {}),
     }),
   } as RequestInit)
+  await refuseRedirect(r, 'registration endpoint')
   if (!r.ok) {
     const said = await r.text().catch(() => '')
     throw new Error(`OAuth client registration failed (${r.status})${said ? `: ${said.slice(0, 300)}` : ''}`)
@@ -287,6 +353,14 @@ const expiresAtFrom = (expiresIn: unknown): number | undefined => {
 const isExpired = (t: StoredTokens): boolean => typeof t.expiresAt === 'number' && t.expiresAt <= Date.now()
 
 const refreshing = new Map<string, Promise<string | undefined>>()
+/** Raised by deleteTokens, so that a refresh or sign-in that began before cannot write the deleted tokens back. */
+const generations = new Map<string, number>()
+const generation = (name: string): number => generations.get(name) ?? 0
+function writeTokensIf(name: string, at: number, tokens: StoredTokens): boolean {
+  if (generation(name) !== at) return false
+  writeTokens(name, tokens)
+  return true
+}
 function singleFlight(name: string, work: () => Promise<string | undefined>): Promise<string | undefined> {
   const running = refreshing.get(name)
   if (running) return running
@@ -307,8 +381,10 @@ function tokenForm(t: StoredTokens, grant: string, extra: Record<string, string>
 }
 
 async function doRefresh(name: string): Promise<string | undefined> {
+  const at = generation(name)
   const t = readTokens(name)
   if (!t || !t.refreshToken || !t.tokenEndpoint || !t.clientId) return undefined
+  requireSecure(t.tokenEndpoint, 'token endpoint')
   let r: Response
   try {
     r = await fetch(t.tokenEndpoint, {
@@ -319,6 +395,7 @@ async function doRefresh(name: string): Promise<string | undefined> {
   } catch (e) {
     throw new Error(`could not refresh the OAuth sign-in for ${name}: ${(e as Error).message}`)
   }
+  await refuseRedirect(r, 'token endpoint')
   if (!r.ok) {
     const raw = await r.text().catch(() => '')
     let detail = raw.slice(0, 300)
@@ -343,7 +420,7 @@ async function doRefresh(name: string): Promise<string | undefined> {
     ...(expiresAt !== undefined ? { expiresAt } : { expiresAt: undefined }),
   }
   if (expiresAt === undefined) delete next.expiresAt
-  writeTokens(name, next)
+  if (!writeTokensIf(name, at, next)) return undefined      // disconnected meanwhile
   return next.accessToken
 }
 
@@ -360,13 +437,22 @@ export async function getValidToken(name: string): Promise<string | undefined> {
   })
 }
 
-/** Forces a refresh of the access token for `name`. Concurrent callers share one refresh, so rotated refresh tokens are not reused. */
-export async function refreshOAuthToken(name: string): Promise<string | undefined> {
-  return singleFlight(name, () => doRefresh(name))
+/**
+ * Forces a refresh of the access token for `name`. Concurrent callers share one refresh, so rotated refresh tokens are not reused.
+ * With `stale`, the token a refused request carried, it refreshes only while that is still the stored token: when another
+ * request has already replaced it, the new one is given instead.
+ */
+export async function refreshOAuthToken(name: string, stale?: string): Promise<string | undefined> {
+  return singleFlight(name, async () => {
+    const t = readTokens(name)
+    if (stale !== undefined && t && t.accessToken !== stale && !isExpired(t)) return t.accessToken
+    return doRefresh(name)
+  })
 }
 
 /** Removes the stored tokens for a server. */
 export async function deleteTokens(name: string): Promise<void> {
+  generations.set(name, generation(name) + 1)
   const running = refreshing.get(name)
   if (running) await running.catch(() => {})
   try { unlinkSync(tokenFile(name)) } catch (e) {
@@ -403,6 +489,7 @@ export async function tokenStatus(name: string): Promise<TokenStatus> {
 
 function openBrowser(url: string): void {
   try {
+    if (!/^https?:$/.test(new URL(url).protocol)) return      // only a web address is handed to another program
     const chosen = process.env.BROWSER
     if (chosen) {
       const argv = existsSync(chosen) ? [chosen, url] : [...chosen.trim().split(/\s+/).filter(Boolean), url]
@@ -410,14 +497,18 @@ function openBrowser(url: string): void {
       return
     }
     if (process.platform === 'darwin') Bun.spawn(['open', url], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
-    else if (process.platform === 'win32') Bun.spawn(['cmd', '/c', 'start', '', url], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
+    // Not `cmd /c start`: cmd would read & | ^ in the address as commands. rundll32 takes it as one argument, unparsed.
+    else if (process.platform === 'win32') Bun.spawn(['rundll32', 'url.dll,FileProtocolHandler', url], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
     else Bun.spawn(['xdg-open', url], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
   } catch { /* the URL is printed, so a person can still open it */ }
 }
 
-function html(said: string): Response {
-  return new Response(`<!doctype html><meta charset="utf-8"><title>codemode</title><p>${said}</p>`, {
-    headers: { 'content-type': 'text/html; charset=utf-8' },
+const escapeHtml = (s: string): string => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+/** A page for the browser after the sign-in. `said` is escaped, so it may hold what the authorization server sent. */
+function html(said: string, status = 200): Response {
+  return new Response(`<!doctype html><meta charset="utf-8"><title>codemode</title><p>${escapeHtml(said)}</p>`, {
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': "default-src 'none'" },
   })
 }
 
@@ -442,7 +533,7 @@ async function loopbackCallback(state: string, timeoutMs: number): Promise<{ por
       if (error) {
         const description = u.searchParams.get('error_description')
         done({ error: new Error(`the OAuth sign-in was refused: ${error}${description ? ` (${description})` : ''}`) })
-        return html('The sign-in was refused. You can close this window.')
+        return html(`The sign-in was refused: ${error}${description ? ` (${description.slice(0, 300)})` : ''}. You can close this window.`)
       }
       const code = u.searchParams.get('code')
       if (!code) {
@@ -496,8 +587,12 @@ export async function authorizeOAuth(
   }
   if (!name) throw new Error('OAuth sign-in needs the server name')
   if (!url) throw new Error('OAuth sign-in needs the address of the MCP server')
+  const at = generation(name)
   const headers = options.headers ?? {}
   const discovery = options.discovery ?? await discoverOAuth(url, headers)
+  requireSecure(discovery.authorizationEndpoint, 'authorization endpoint')
+  requireSecure(discovery.tokenEndpoint, 'token endpoint')
+  if (discovery.registrationEndpoint) requireSecure(discovery.registrationEndpoint, 'registration endpoint')
   const scope = options.scope ?? discovery.scope
   const resource = options.resource ?? discovery.resource
   const timeoutMs = options.timeoutMs ?? 300_000
@@ -544,6 +639,7 @@ export async function authorizeOAuth(
     } catch (e) {
       throw new Error(`could not reach the OAuth token endpoint: ${(e as Error).message}`)
     }
+    await refuseRedirect(r, 'token endpoint')
     if (!r.ok) {
       const raw = await r.text().catch(() => '')
       let detail = raw.slice(0, 300)
@@ -571,7 +667,7 @@ export async function authorizeOAuth(
       ...(discovery.issuer ? { issuer: discovery.issuer } : {}),
       updatedAt: Date.now(),
     }
-    writeTokens(name, stored)
+    if (!writeTokensIf(name, at, stored)) throw new Error(`${name} was disconnected during the sign-in, so its tokens were not kept`)
     return stored
   } finally {
     callback.stop()
