@@ -14,6 +14,8 @@ Read this before you connect something to codemode:
   script may change, the more that can do.
 - **Keys are kept in plain text** in `plugins/servers/.env`, which Git ignores. Name them with `${NAME}` when you connect a
   server. A key typed straight into a `connect` command is saved with the connection.
+- **OAuth tokens are kept in plain text** in a `0600` file under the servers plugin's data folder (`plugins/servers/oauth.ts`).
+  They are not encrypted; protect access to your user account and that data folder.
 - **Long results are kept in files** on your computer, not encrypted.
 
 codemode is a Liquid app, so [Liquid's security page](https://github.com/orkestrate-dot-space/liquid/blob/main/SECURITY.md) applies

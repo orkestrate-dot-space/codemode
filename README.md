@@ -22,7 +22,7 @@ codemode doctor               # check Liquid, Bun, and connected servers
 codemode audit                # inspect the append-only 0o600 policy audit log
 ```
 
-Background runs are available through `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume`. Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`), page long spilled outputs with `sliceResult(id, offset, length)`, and preview tool references/approvals with `script.preflight({ code })`.
+Background runs are available through the Liquid app/CLI tools `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume` (the CLI exposes them as `codemode launch`, `status`, `cancel`, `suspend`, and `resume`), and `script.preflight({ code })` is a Liquid app/CLI tool too (`codemode preflight`). The MCP server exposes only `catalog.search` and `script.exec`. Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`), page long spilled outputs with `sliceResult(id, offset, length)`.
 
 codemode is a [Liquid](https://github.com/orkestrate-dot-space/liquid) app: its source is yours, and an agent can change it
 while it works. An agent that runs scripts over its tools by itself does not need codemode. Connect it to your apps directly.
@@ -47,6 +47,8 @@ codemode connect files -- npx -y @modelcontextprotocol/server-filesystem ~/Docum
 codemode connect linear --url https://example.com/mcp --header Authorization='Bearer ${LINEAR_KEY}'
 codemode mcp --help                                        # how to add codemode to your agent
 ```
+
+The `npx` example needs Node.js and npm on your `PATH`; if you do not have them, use `bunx` instead of `npx`.
 
 `codemode apps` lists the Liquid apps you could connect, `list` shows what is connected, and `disconnect NAME` ends it.
 
