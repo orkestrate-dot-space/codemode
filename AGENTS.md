@@ -16,19 +16,22 @@ for the person you work for to decide.
 | local `lib/` helper imports, preflight, `sliceResult` | `plugins/script/index.ts` |
 | how long a script may run and how much it shows, for every script | `plugins/script/.env`, or the top of `plugins/script/index.ts` |
 | which calls are refused | `may` in `plugins/policy/index.ts` |
-| how the person is asked | `plugins/policy/terminal.ts`; the `codemode` command passes on which terminal it is |
+| how the person is asked | `plugins/policy/terminal.ts`; the `codemode` command passes on which terminal it is; it checks the opened terminal fd with `isatty`, not just its path |
 | how tools are found and ranked | `score` in `plugins/catalog/index.ts` |
 | how a tool is shown | `signature` there, and `plugins/catalog/types.ts` |
 | what `connect` takes, how servers are started, how long a list of tools is kept | `plugins/servers/index.ts` |
-| what agents are told of the connected servers before they search | `plugins/agents/index.ts` |
+| what agents see (search description, resources/prompts, `list_changed`) | `plugins/agents/index.ts` |
 | how the tools of a server are named in scripts | `named` in `plugins/servers/index.ts` |
 | what a script gets from an answer | `plugins/servers/value.ts` |
-| MCP over HTTP & OAuth | `plugins/servers/http.ts`, `plugins/servers/oauth.ts` |
-| config auto-import & `doctor` | `plugins/import/index.ts` |
-| policy audit log | `audit.jsonl` in `plugins/policy` folder (`audit` tool) |
-| the processes of the local servers | `plugins/liquid/pipes`. **Any change there restarts all of them** |
+| MCP over HTTP & OAuth | `plugins/servers/http.ts`, `plugins/servers/oauth.ts`; OAuth strips custom headers on cross-origin redirects |
+| config auto-import & `doctor` | `plugins/import/index.ts`; JSONC comments/trailing commas, project `.cursor/mcp.json`, `Bun.which` + `bun --version`; `import` exits non-zero when nothing connects and there are errors |
+| policy audit log (tool calls and resource/prompt access) | `audit.jsonl` in `plugins/policy` folder (`audit` tool); append-only `0600` JSONL with a hash chain |
+| long result spill files | `cut()` in `plugins/script/index.ts`; IDs are 128-bit CSPRNG, files `0600` |
+| the processes of the local servers | `plugins/liquid/pipes`; children get a minimal env (PATH, HOME, configured keys), not all of codemode's. **Any change there restarts all of them** |
 
 A call goes `script.exec` > `policy.run` > `servers.use` > `pipes.ask`, or HTTP. `servers.use` refuses anyone but `policy`.
+The MCP surface is `search` and `exec`, plus proxied `resources/*` and `prompts/*` (`codemode://SERVER/...` URIs and
+`SERVER:PROMPT` names) and `notifications/tools/list_changed`. Script `console` lines stream as progress pieces (50 chunks, 300 chars).
 
 Scripts run in Psychoscript, and `health` in `plugins/script/index.ts` runs one before each load. The tests are `bun test`, about
 20 seconds, on a copy with a home folder of its own.

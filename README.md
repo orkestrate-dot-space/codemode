@@ -18,11 +18,18 @@ codemode run - <<'TS'         # run a script from stdin (or a file path)
 return await map([1, 2, 3], (n) => n * 2, { concurrency: 2 })
 TS
 codemode import               # auto-discover MCP configs (Claude Code, OpenCode, omp, Cursor, VS Code), read-only
-codemode doctor               # check Liquid, Bun, and connected servers
+codemode discover             # show what import would find, without connecting
+codemode doctor               # check Liquid, Bun on PATH, and connected servers
 codemode audit                # inspect the append-only 0o600 policy audit log
 ```
 
-Background runs are available through the Liquid app/CLI tools `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume` (the CLI exposes them as `codemode launch`, `status`, `cancel`, `suspend`, and `resume`), and `script.preflight({ code })` is a Liquid app/CLI tool too (`codemode preflight`). The MCP server exposes only `catalog.search` and `script.exec`. Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`) and page long spilled outputs with `sliceResult(id, offset, length)`.
+Auto-discovery also reads a project-local `.cursor/mcp.json`, and accepts JSONC comments and trailing commas in `.vscode/mcp.json` and the other configs. `import` exits non-zero when nothing was connected and there were invalid configs or failed connects. `doctor` checks `bun` with `Bun.which` and runs `bun --version` (not only the embedded runtime), prints each server as `ok (ms)` or `down (ms)` with a hint, and exits non-zero when it finds problems. Every command accepts `--help` or `-h`.
+
+Background runs are available through the Liquid app/CLI tools `script.launch`, `script.status`, `script.cancel`, `script.suspend`, and `script.resume` (the CLI exposes them as `codemode launch`, `status`, `cancel`, `suspend`, and `resume`), and `script.preflight({ code })` is a Liquid app/CLI tool too (`codemode preflight`).
+
+The MCP server exposes `search` and `exec`, proxies the connected servers' resources and prompts (`resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, `prompts/get`), and sends `notifications/tools/list_changed` when what is connected changes. Proxied resource URIs are `codemode://SERVER/ENCODED-URI`, and proxied prompts are named `SERVER:PROMPT`. `search` includes a server's own instructions as `// Instructions (SERVER): ...` lines (up to 500 characters). Scripts can also import local reviewed helpers from `codemode/lib/<name>.ts` (`import { ... } from 'lib/<name>'`) and page long spilled outputs with `sliceResult(id, offset, length)`. `console.log` lines also stream to the agent as MCP progress while a script runs (up to 50 chunks of 300 characters each), and still appear in the final `--- console ---` trailer.
+
+Liquid's own commands `list`, `status`, `search`, and `run` are shadowed by codemode's. To run the Liquid command, use `codemode app <cmd>` (for example `codemode app list`).
 
 codemode is a [Liquid](https://github.com/orkestrate-dot-space/liquid) app: its source is yours, and an agent can change it
 while it works. An agent that runs scripts over its tools by itself does not need codemode. Connect it to your apps directly.
@@ -85,9 +92,13 @@ what its server says.
 
 None is a ceiling. A script stops after 600 seconds and shows 40,000 characters of its result, unless `exec` is given another
 `timeoutSeconds` or `maxOutput`; 0 is no limit. A longer result is kept in a file. `CODEMODE_TIMEOUT_SECONDS` and
-`CODEMODE_MAX_OUTPUT` in `plugins/script/.env` change that for every script. Tool calls have no limit unless `maxCalls` is given,
+`CODEMODE_MAX_OUTPUT` in `plugins/script/.env` change that for every script; run `codemode load -m "limits"` after editing that file. Tool calls have no limit unless `maxCalls` is given,
 and no time limit of their own. A server has 60 seconds to start; `connect --start-seconds` changes that. Your agent may have a
 time limit of its own for a tool.
+
+## v0.2.0
+
+This tree is ready for v0.2.0: the MCP surface proxies resources and prompts, sends live tool-list notifications, carries server instructions into `search`, streams `console` progress, and has stricter `doctor` and `import` checks. The old npm package warning below still applies.
 
 ## If you used the old npm package
 

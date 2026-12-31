@@ -72,11 +72,12 @@ function sourcePaths(from?: string): string[] {
     join(cwd, 'opencode.json'),
     join(home, '.omp/mcp.json'),
     join(home, '.cursor/mcp.json'),
+    join(cwd, '.cursor/mcp.json'),
     join(cwd, '.vscode/mcp.json'),
   ].map((p) => resolve(p))).filter((p) => existsSync(p) && !isDir(p))
 }
 
-/** JSON with comments, as VS Code and OpenCode allow. */
+/** JSON with comments and trailing commas, as VS Code and OpenCode allow. */
 function stripComments(text: string): string {
   let out = ''
   let inString = false
@@ -94,7 +95,25 @@ function stripComments(text: string): string {
     if (c === '/' && n === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++; i++; continue }
     out += c
   }
-  return out
+  let clean = ''
+  inString = false
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i]!
+    if (inString) {
+      clean += c
+      if (c === '\\') { clean += out[i + 1] ?? ''; i++; continue }
+      if (c === '"') inString = false
+      continue
+    }
+    if (c === '"') { inString = true; clean += c; continue }
+    if (c === ',') {
+      let j = i + 1
+      while (j < out.length && /\s/.test(out[j]!)) j++
+      if (out[j] === '}' || out[j] === ']') continue
+    }
+    clean += c
+  }
+  return clean
 }
 
 function readConfig(file: string): any {
@@ -347,7 +366,12 @@ export async function importConfig({ from, dryRun = false }: {
     if (connectedNow.has(candidate.name)) { skipped.push({ name: candidate.name, reason: 'already connected' }); continue }
     if (candidate.status === 'collision') { skipped.push({ name: candidate.name, reason: candidate.issues.find((i) => i.startsWith('name collision')) ?? 'name collision' }); continue }
     if (candidate.status === 'unresolved') { skipped.push({ name: candidate.name, reason: candidate.issues.join('; ') }); continue }
-    if (candidate.status === 'invalid') { failed.push({ name: candidate.name, reason: candidate.issues.join('; ') || 'invalid config' }); continue }
+    if (candidate.status === 'invalid') {
+      const reason = candidate.issues.join('; ') || 'invalid config'
+      if (dryRun) skipped.push({ name: candidate.name, reason: `invalid: ${reason}` })
+      else failed.push({ name: candidate.name, reason })
+      continue
+    }
     if (dryRun) { would.push(candidate); continue }
     try {
       const result = await call('servers.connect', connectInput(candidate))
@@ -385,7 +409,11 @@ export async function importConfig({ from, dryRun = false }: {
     for (const error of scan.errors) lines.push(`  ${error.file}: ${error.message}`)
   }
   if (!scan.candidates.length && !scan.errors.length) lines.push('', 'No MCP servers to import.')
-  return lines.join('\n')
+  const summary = lines.join('\n')
+  if (!dryRun && connected.length === 0 && (failed.length > 0 || scan.errors.length > 0)) {
+    throw new Error(`${summary}\n\nImport failed: nothing was connected. Fix the errors above, or run: codemode import --from PATH`)
+  }
+  return summary
 }
 
 function versionOf(text: string): [number, number, number] | undefined {
@@ -404,18 +432,30 @@ export async function doctor() {
   const hints: string[] = []
   let allGood = true
 
-  const bun = (process.versions as any).bun ?? (typeof Bun !== 'undefined' ? Bun.version : undefined)
-  if (!bun) {
+  const bunPath = typeof Bun !== 'undefined' && typeof Bun.which === 'function' ? Bun.which('bun') : undefined
+  if (!bunPath) {
     allGood = false
-    lines.push('Bun: not found')
+    lines.push('Bun: not found on PATH')
     hints.push('Install Bun: curl -fsSL https://bun.sh/install | bash')
   } else {
-    const v = versionOf(bun)
-    if (v && older(v, [1, 0, 0])) {
+    try {
+      const out = execFileSync(bunPath, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      const v = versionOf(out)
+      const shown = v ? v.join('.') : out.split('\n')[0] || 'unknown'
+      if (!v) {
+        allGood = false
+        lines.push(`Bun: ${shown} (warning: could not read the version; codemode needs 1.0.0 or newer)`)
+        hints.push('Update Bun: bun upgrade')
+      } else if (older(v, [1, 0, 0])) {
+        allGood = false
+        lines.push(`Bun: ${shown} (warning: 1.0.0 or newer is recommended)`)
+        hints.push('Update Bun: bun upgrade')
+      } else lines.push(`Bun: ${shown} (ok)`)
+    } catch (e) {
       allGood = false
-      lines.push(`Bun: ${bun} (warning: 1.0.0 or newer is recommended)`)
-      hints.push('Update Bun: bun upgrade')
-    } else lines.push(`Bun: ${bun} (ok)`)
+      lines.push(`Bun: could not run ${bunPath}: ${(e as Error).message}`)
+      hints.push('Install Bun: curl -fsSL https://bun.sh/install | bash')
+    }
   }
 
   const liquid = liquidBinary()
@@ -479,5 +519,6 @@ export async function doctor() {
     hints.push(allGood ? 'Everything looks good. Run codemode list to see what is connected and codemode search to find tools.' : 'Review the warnings above.')
   }
   for (const hint of hints) lines.push(`  - ${hint}`)
+  if (!allGood) throw new Error(`${lines.join('\n')}\n\nStatus: problems found`)
   return lines.join('\n')
 }
