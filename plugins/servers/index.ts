@@ -32,6 +32,13 @@ const sites = new Map<string, { of: string, http: Http }>()
 const configHashes = new Map<string, string>()
 const breakers = new Map<string, Breaker>()
 const sessionWrites = new Map<string, Promise<void>>()
+/** What each server said in its answer to initialize: how to use it, and what it supports. Kept until it is hung up. */
+const greetings = new Map<string, { instructions?: string, capabilities?: Record<string, unknown> }>()
+/** The resources and prompts each server offered when last asked, alongside `lists`. */
+const extras = new Map<string, { resources?: any[], prompts?: any[], at: number }>()
+/** False once `pipes` has shown it cannot tell of notifications, so that it is not asked again. */
+let pipeEvents = true
+const EXTRAS_SECONDS = 5
 
 /** A name as a script writes it: tools.my_server.list_issues for my-server and list-issues. */
 const written = (name: string): string => name.replace(/[^A-Za-z0-9_$]/g, '_').replace(/^(?=\d)/, '_')
@@ -173,10 +180,75 @@ export async function offers({ now, server }: { now?: boolean, server?: string }
   if (server && !all.length) throw new Error(await noServer(server))
   const last = new Map((await known.all()).map((k) => [k.key, k.value]))
   return Promise.all(all.map(async ({ key: name, value: s }) => {
-    const about = s.app ? purpose(s.app) : undefined
-    if (!now) return { name, about, tools: last.get(name) ?? [] }
-    try { return { name, about, tools: await fresh(name, s, true) } } catch (e) { return { name, about, tools: last.get(name) ?? [], why: (e as Error).message } }
+    const describe = () => {
+      const instructions = greetings.get(name)?.instructions
+      const x = extras.get(name)
+      return {
+        name, about: s.app ? purpose(s.app) : firstLine(instructions),
+        ...(instructions ? { instructions } : {}),
+        ...(x?.resources ? { resources: x.resources } : {}),
+        ...(x?.prompts ? { prompts: x.prompts } : {}),
+      }
+    }
+    const cached = () => lists.get(name)?.tools ?? last.get(name) ?? []
+    if (!now) return { ...describe(), tools: cached() }
+    try {
+      const tools = await fresh(name, s, true)
+      if (!s.app) await askExtras(name, s).catch(() => {})
+      return { ...describe(), tools }
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e)
+      const authHint = hintFor(name, s, why)
+      return { ...describe(), tools: cached(), why, ...(authHint ? { authHint } : {}) }
+    }
   }))
+}
+
+/** The URI templates of the resources an MCP server offers; none when it has no such list. */
+export async function resourceTemplates({ server }: { server: string }) {
+  const s = await connected(server)
+  const all: any[] = []
+  let cursor: string | undefined
+  try {
+    do {
+      const r = await send(server, s, 'resources/templates/list', cursor ? { cursor } : {}, startTime(s))
+      all.push(...(r?.resourceTemplates ?? []))
+      cursor = r?.nextCursor
+    } while (cursor)
+  } catch (e) {
+    if (unsupported(e)) return []
+    throw e
+  }
+  return all
+}
+
+const firstLine = (text?: string): string | undefined => text?.trim().split('\n')[0]?.slice(0, 160) || undefined
+const unsupported = (e: unknown): boolean => /-32601|method not found|not (?:supported|implemented)|unsupported|unknown method/i.test(e instanceof Error ? e.message : String(e))
+/** One line that says how to fix a server that cannot be reached because of its key or sign-in. */
+function hintFor(name: string, s: Server, why: string): string | undefined {
+  if (!/\b40[13]\b|unauthori[sz]ed|oauth|token|sign-in|expired|refuses the key/i.test(why)) return undefined
+  if (s.oauth) return `${command()} login ${name}`
+  if (s.url) return `set its key in ${join(appDir(), 'plugins/servers/.env')}, or reconnect with --oauth: ${command()} disconnect ${name}, then ${command()} connect ${name} --url ${s.url} --oauth`
+  return `check the keys of ${name} in ${join(appDir(), 'plugins/servers/.env')}`
+}
+/** Asks a server for its resources and prompts, each within a few seconds; what it does not support or cannot answer is left out. */
+async function askExtras(name: string, s: Server): Promise<void> {
+  const caps = greetings.get(name)?.capabilities
+  const listed = async (method: string, key: string, capability: string): Promise<any[] | undefined> => {
+    if (caps && !caps[capability]) return undefined
+    try {
+      const all: any[] = []
+      let cursor: string | undefined
+      do {
+        const r = await send(name, s, method, cursor ? { cursor } : {}, EXTRAS_SECONDS, false)      // a slow list must not open the circuit
+        all.push(...(r?.[key] ?? []))
+        cursor = r?.nextCursor
+      } while (cursor)
+      return all
+    } catch { return extras.get(name)?.[key as 'resources' | 'prompts'] }
+  }
+  const [resources, prompts] = await Promise.all([listed('resources/list', 'resources', 'resources'), listed('prompts/list', 'prompts', 'prompts')])
+  if (await servers.get(name)) extras.set(name, { ...(resources ? { resources } : {}), ...(prompts ? { prompts } : {}), at: Date.now() })
 }
 
 /** For `policy`: the tool that a script or a person means. */
@@ -250,10 +322,28 @@ export async function getPrompt({ server, name, args }: { server: string, name: 
 
 async function fresh(name: string, s: Server, now = false): Promise<Tool[]> {
   const have = lists.get(name)
-  if (!now && have && Date.now() - have.at < FRESH_MS) return have.tools
+  if (!now && have && Date.now() - have.at < FRESH_MS && !await toolsChanged(name, s)) return have.tools
   const tools = await ask(name, s)
   if (await servers.get(name)) await keep(name, tools)      // it may have been disconnected meanwhile
   return tools
+}
+/** Whether the server has said notifications/tools/list_changed since its tools were last asked for. Never throws. */
+async function toolsChanged(name: string, s: Server): Promise<boolean> {
+  try {
+    if (s.url) {
+      const http = sites.get(name)?.http as (Http & { toolsDirty?: boolean }) | undefined
+      if (!http?.toolsDirty) return false
+      http.toolsDirty = false
+      return true
+    }
+    if (!pipeEvents) return false
+    const e = await call('pipes.events', { name })
+    const said = Array.isArray(e) ? e : Array.isArray(e?.events) ? e.events : []
+    return e?.toolsDirty === true || said.some((m: any) => (m?.method ?? m) === 'notifications/tools/list_changed')
+  } catch {
+    if (!s.url) pipeEvents = false
+    return false
+  }
 }
 async function keep(name: string, tools: Tool[]): Promise<void> {
   lists.set(name, { tools, at: Date.now() })
@@ -345,7 +435,7 @@ function saveSession(name: string, session: { session?: string, version?: string
 }
 
 /** Sends a request and gives its result. Without `seconds` it waits as long as the caller does. */
-async function send(name: string, s: Server, method: string, params: object, seconds?: number): Promise<any> {
+async function send(name: string, s: Server, method: string, params: object, seconds?: number, circuit = true): Promise<any> {
   await checkConfig(name, s)
   let http: Http | undefined
   if (s.url) {
@@ -372,12 +462,14 @@ async function send(name: string, s: Server, method: string, params: object, sec
   try {
     if (s.url) {
       raw = await http!.request(method, params, seconds, stopped())
+      greeted(name, http as unknown as { instructions?: unknown, capabilities?: unknown })
     } else {
       for (const again of [true, false]) {
-        await call('pipes.open', {
+        const opened = await call('pipes.open', {
           name, command: s.command!.map(expand), cwd: s.cwd, env: filled(s.env ?? {}),
           first: [{ method: 'initialize', params: HELLO, seconds: startTime(s) }, { method: 'notifications/initialized' }],
         })
+        greeted(name, opened?.first?.[0]?.result)
         const a = await call('pipes.ask', { name, method, params, ...(seconds !== undefined ? { seconds } : {}), cancel: 'notifications/cancelled' }, { signal: stopped() })
         if (a.late) throw new Error(a.late.why)
         if (!a.gone) { raw = a; break }
@@ -386,11 +478,19 @@ async function send(name: string, s: Server, method: string, params: object, sec
       }
     }
   } catch (e) {
-    failCircuit(name, e)
+    if (circuit) failCircuit(name, e)
+    else { const b = breakers.get(name); if (b) b.probing = false }
     throw e
   }
   passCircuit(name)
   return answer(raw)
+}
+/** Keeps the instructions and capabilities of a server's answer to initialize. */
+function greeted(name: string, result?: { instructions?: unknown, capabilities?: unknown }): void {
+  if (!result) return
+  const instructions = typeof result.instructions === 'string' && result.instructions.trim() ? result.instructions : undefined
+  const capabilities = result.capabilities && typeof result.capabilities === 'object' ? result.capabilities as Record<string, unknown> : undefined
+  if (instructions || capabilities) greetings.set(name, { ...(instructions ? { instructions } : {}), ...(capabilities ? { capabilities } : {}) })
 }
 function answer(a: any): any {
   if (a.error) throw new Error(a.error.message ?? JSON.stringify(a.error))
@@ -398,6 +498,8 @@ function answer(a: any): any {
 }
 async function hangUp(name: string): Promise<void> {
   lists.delete(name)
+  extras.delete(name)
+  greetings.delete(name)
   configHashes.delete(name)
   breakers.delete(name)
   await configs.remove(name).catch(() => {})

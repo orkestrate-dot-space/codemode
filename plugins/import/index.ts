@@ -442,26 +442,34 @@ export async function doctor() {
     hints.push('Install Liquid: curl -fsSL https://github.com/orkestrate-dot-space/liquid/releases/latest/download/install.sh | sh')
   }
 
-  let offers: { name: string, tools: { as: string }[], why?: string }[]
-  try { offers = await call('servers.offers', { now: true }) } catch (e) {
+  type Offer = { name: string, tools: { as: string }[], resources?: unknown[], prompts?: unknown[], why?: string, authHint?: string }
+  let names: string[] | undefined
+  try { names = (await call('servers.offers', {}) as Offer[]).map((s) => s.name) } catch (e) {
     allGood = false
-    offers = []
     lines.push(`Servers: could not check: ${(e as Error).message}`)
     hints.push('Could not load connected servers. Run codemode list to see the error.')
   }
-  if (!offers.length) {
+  if (names && !names.length) {
     lines.push('Servers: none connected')
     hints.push('Connect a server: codemode connect NAME -- COMMAND, or import existing configs: codemode import')
-  } else {
-    lines.push(`Servers: ${offers.length} connected`)
-    for (const s of offers) {
+  } else if (names) {
+    lines.push(`Servers: ${names.length} connected`)
+    // Each server is asked on its own, so that one that is down or slow cannot hide the others.
+    const checked = await Promise.all(names.map(async (name) => {
+      const started = Date.now()
+      let s: Offer
+      try { s = (await call('servers.offers', { now: true, server: name }) as Offer[])[0] ?? { name, tools: [], why: 'it is no longer connected' } } catch (e) { s = { name, tools: [], why: (e as Error).message } }
+      return { s, ms: Date.now() - started }
+    }))
+    const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+    for (const { s, ms } of checked) {
+      const counts = [plural(s.tools.length, 'tool'), ...(s.resources ? [plural(s.resources.length, 'resource')] : []), ...(s.prompts ? [plural(s.prompts.length, 'prompt')] : [])].join(', ')
       if (s.why) {
         allGood = false
-        lines.push(`  ${s.name}: cannot be reached: ${s.why}`)
-        hints.push(`Check ${s.name}: verify its command or URL and keys in plugins/servers/.env; reconnect with codemode connect, or remove it with codemode disconnect ${s.name}`)
+        lines.push(`  ${s.name}: down (${ms} ms): ${s.why.replace(/[\r\n]+/g, ' ')}${s.tools.length ? ` [${counts} cached]` : ''}`)
+        hints.push(s.authHint ? `Fix ${s.name}: ${s.authHint}` : `Fix ${s.name}: check its command or URL and keys in plugins/servers/.env, or remove it: codemode disconnect ${s.name}`)
       } else {
-        const count = s.tools.length
-        lines.push(`  ${s.name}: ${count} tool${count === 1 ? '' : 's'} reachable`)
+        lines.push(`  ${s.name}: ok (${ms} ms), ${counts}`)
       }
     }
   }
