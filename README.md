@@ -11,7 +11,7 @@ const open = await tools.github.list_issues({ owner: 'acme', repo: 'shop' })
 for (const i of open.filter((i) => i.comments > 5)) await tools.tasks.add({ title: i.title })
 ```
 
-A Liquid app with several plugins keeps them apart: `tools.openswarm.worktree.create(...)`, `tools.openswarm.check.all(...)`. Scripts also have `sleep(ms)`, `map(items, fn, opts)`, `mapSettled(items, fn, opts)`, `retry(fn, opts)`, and read-only `resources.SERVER.list/read` and `prompts.SERVER.list/get`.
+A Liquid app with several plugins keeps them apart: `tools.openswarm.worktree.create(...)`, `tools.openswarm.check.all(...)`. Scripts also have `sleep(ms)`, `map(items, fn, opts)`, `mapSettled(items, fn, opts)`, `retry(fn, opts)`, and read-only `resources.SERVER.list/read` and `prompts.SERVER.list/get`. `codemode` is the standalone multi-server MCP gateway (`tools.*`), distinct from OpenSwarm's built-in `exec`/`launch` swarm script runner (`app.*`).
 
 ```sh
 codemode run - <<'TS'         # run a script from stdin (or a file path)
