@@ -2,7 +2,7 @@
 // files, network, processes, keys or timers. Every tool it calls goes through `policy`.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { appDir, call, folder, state, stopped } from 'liquid'
+import { appDir, call, folder, piece, state, stopped } from 'liquid'
 import { Host, Runtime } from 'psychoscript'
 
 // What holds for a script that does not say otherwise. None of these is a ceiling: 0 is no limit, and any number is taken.
@@ -11,6 +11,8 @@ const TIMEOUT_SECONDS = Number(process.env.CODEMODE_TIMEOUT_SECONDS ?? 600)
 const MAX_OUTPUT = Number(process.env.CODEMODE_MAX_OUTPUT ?? 40_000)      // characters
 const MAX_LOG_LINE = 4_000
 const MAX_LOG_TOTAL = 20_000
+const MAX_STREAM_PIECES = 50
+const MAX_STREAM_LINE = 300
 const MAX_RECENT = 20
 const KEEP = 20      // whole results that were too long to show
 
@@ -22,7 +24,7 @@ interface OfferTool {
   annotations?: { readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean }
 }
 interface Offer { name: string, tools: OfferTool[] }
-interface Ran { calls: Map<string, number>, blocked: Set<string>, log: string[], logBytes: number, logTruncated: boolean }
+interface Ran { calls: Map<string, number>, blocked: Set<string>, log: string[], logBytes: number, logTruncated: boolean, streamed: number }
 interface Limits { timeoutSeconds: number, maxCalls: number, maxOutput: number }
 interface JobRecord {
   runId: string
@@ -202,7 +204,7 @@ export async function resume({ runId }: { runId: string }) {
   if (rec.status !== 'suspended' || !rec.snapshotFile || !existsSync(rec.snapshotFile)) {
     throw new Error(`Run "${runId}" is not suspended or its snapshot is missing.`)
   }
-  const runtime = makeRuntime(rec.args, rec.offers, rec.limits, { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false })
+  const runtime = makeRuntime(rec.args, rec.offers, rec.limits, { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false, streamed: 0 })
   if (typeof (runtime as any).resume !== 'function') {
     throw new Error('This Psychoscript runtime does not support resume().')
   }
@@ -294,7 +296,7 @@ function makeRuntime(args: Record<string, unknown>, offers: Offer[], most: Limit
   })
 }
 
-const PRELUDE = `async function map(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0,bad=false,err;const w=async()=>{while(!bad&&k<items.length){const i=k++;try{out[i]=await fn(items[i],i)}catch(e){if(!bad){bad=true;err=e}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));if(bad)throw err;return out};async function mapSettled(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0;const w=async()=>{while(k<items.length){const i=k++;try{out[i]={ok:true,value:await fn(items[i],i)}}catch(e){out[i]={ok:false,error:e?.message??String(e)}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));return out};async function retry(fn,opts){const n=Math.max(0,Number(opts?.retries??2));let d=Math.max(0,Number(opts?.delayMs??250));const f=Math.max(1,Number(opts?.factor??2));const ok=opts?.shouldRetry;let a=0;for(;;){try{return await fn(a)}catch(e){if(a>=n)throw e;if(ok&&!(await ok(e,a)))throw e;await sleep(d);a++;d*=f}}};function __fmt(v,seen,js){if(typeof v==='string')return js?JSON.stringify(v):v;if(typeof v==='bigint')return js?JSON.stringify(v+'n'):v+'n';if(v===null||v===undefined||typeof v!=='object')return String(v);if(v instanceof Date){const t=isNaN(v.getTime())?'Invalid Date':v.toISOString();return js?JSON.stringify(t):t}if(v instanceof RegExp||v instanceof Error){const t=v instanceof Error?(v.stack||v.name+': '+v.message):String(v);return js?JSON.stringify(t):t}seen=seen||[];if(seen.indexOf(v)>=0)return js?'"[Circular]"':'[Circular]';seen.push(v);try{if(v instanceof Map){const t='Map('+v.size+') { '+Array.from(v.entries()).map(([k,val])=>__fmt(k,seen,false)+' => '+__fmt(val,seen,false)).join(', ')+' }';return js?JSON.stringify(t):t}if(v instanceof Set){const t='Set('+v.size+') { '+Array.from(v.values()).map(val=>__fmt(val,seen,false)).join(', ')+' }';return js?JSON.stringify(t):t}if(Array.isArray(v))return '['+v.map(x=>__fmt(x,seen,js)).join(',')+']';return '{'+Object.keys(v).map(k=>{try{return JSON.stringify(k)+':'+__fmt(v[k],seen,true)}catch(e){return JSON.stringify(k)+':"[Unreadable]"'}}).join(',')+'}'}finally{seen.pop()}};const console={log:(...a)=>__log('',a.map(x=>__fmt(x)).join(' ')),info:(...a)=>__log('',a.map(x=>__fmt(x)).join(' ')),debug:(...a)=>__log('',a.map(x=>__fmt(x)).join(' ')),warn:(...a)=>__log('warning: ',a.map(x=>__fmt(x)).join(' ')),error:(...a)=>__log('error: ',a.map(x=>__fmt(x)).join(' '))};`
+const PRELUDE = `async function map(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0,bad=false,err;const w=async()=>{while(!bad&&k<items.length){const i=k++;try{out[i]=await fn(items[i],i)}catch(e){if(!bad){bad=true;err=e}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));if(bad)throw err;return out};async function mapSettled(items,fn,opts){const c=Math.max(1,Number(opts?.concurrency??5)||5);const out=new Array(items.length);let k=0;const w=async()=>{while(k<items.length){const i=k++;try{out[i]={ok:true,value:await fn(items[i],i)}}catch(e){out[i]={ok:false,error:e?.message??String(e)}}}};await Promise.all(Array.from({length:Math.min(c,items.length)},w));return out};async function retry(fn,opts){const n=Math.max(0,Number(opts?.retries??2));let d=Math.max(0,Number(opts?.delayMs??250));const f=Math.max(1,Number(opts?.factor??2));const ok=opts?.shouldRetry;let a=0;for(;;){try{return await fn(a)}catch(e){if(a>=n)throw e;if(ok&&!(await ok(e,a)))throw e;await sleep(d);a++;d*=f}}};function __fmt(v,seen,js){if(typeof v==='string')return js?JSON.stringify(v):v;if(typeof v==='bigint')return js?JSON.stringify(v+'n'):v+'n';if(v===null||v===undefined||typeof v!=='object')return String(v);if(v instanceof Date){const t=isNaN(v.getTime())?'Invalid Date':v.toISOString();return js?JSON.stringify(t):t}if(v instanceof RegExp||v instanceof Error){const t=v instanceof Error?(v.stack||v.name+': '+v.message):String(v);return js?JSON.stringify(t):t}seen=seen||[];if(seen.indexOf(v)>=0)return js?'"[Circular]"':'[Circular]';seen.push(v);try{if(v instanceof Map){const t='Map('+v.size+') { '+Array.from(v.entries()).map(([k,val])=>__fmt(k,seen,false)+' => '+__fmt(val,seen,false)).join(', ')+' }';return js?JSON.stringify(t):t}if(v instanceof Set){const t='Set('+v.size+') { '+Array.from(v.values()).map(val=>__fmt(val,seen,false)).join(', ')+' }';return js?JSON.stringify(t):t}if(Array.isArray(v))return '['+v.map(x=>__fmt(x,seen,js)).join(',')+']';return '{'+Object.keys(v).map(k=>{try{return JSON.stringify(k)+':'+__fmt(v[k],seen,true)}catch(e){return JSON.stringify(k)+':"[Unreadable]"'}}).join(',')+'}'}finally{seen.pop()}};const console={log:(...a)=>__log('',a.map(x=>__fmt(x)).join(' '),'log'),info:(...a)=>__log('',a.map(x=>__fmt(x)).join(' '),'info'),debug:(...a)=>__log('',a.map(x=>__fmt(x)).join(' '),'debug'),warn:(...a)=>__log('warning: ',a.map(x=>__fmt(x)).join(' '),'warn'),error:(...a)=>__log('error: ',a.map(x=>__fmt(x)).join(' '),'error')};`
 
 // ---- virtual modules: lib/<name> from the app's lib folder, sdk/<server>/<name> from servers.sdk
 // Modules are transpiled and wrapped into the script itself as IIFEs, so their code runs only with the
@@ -916,7 +918,7 @@ async function batchAllowHints(code: string, offers: Offer[]): Promise<string[]>
 }
 
 async function run(code: string, args: Record<string, unknown>, offers: Offer[], most: Limits, signal: AbortSignal, onProgram?: (p: any) => void): Promise<string> {
-  const ran: Ran = { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false }
+  const ran: Ran = { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false, streamed: 0 }
   const loaded = await loadModules(code)
   const runtime = makeRuntime(args, offers, most, ran)
   const fullCode = `${PRELUDE}${loaded.prelude}${loaded.code}`
@@ -1018,6 +1020,14 @@ function pushLog(ran: Ran, line: string): void {
   ran.logBytes += clipped.length + 1
 }
 
+function streamLog(ran: Ran, line: string): void {
+  if (ran.streamed >= MAX_STREAM_PIECES) return
+  ran.streamed++
+  try {
+    piece(line.length > MAX_STREAM_LINE ? line.slice(0, MAX_STREAM_LINE) : line)
+  } catch {}
+}
+
 function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise<void>((done) => {
     if (signal.aborted) { done(); return }
@@ -1049,8 +1059,10 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
     const start = rest.map((r) => `${r}.`).join('')
     return all.filter((a) => a.startsWith(start)).map((a) => a.slice(start.length))
   }
-  const say = (mark: string) => Host.fn((all: readonly unknown[]) => {
-    pushLog(ran, mark + all.map((a) => formatValue(a)).join(' '))
+  const say = (mark: string, stream = false) => Host.fn((all: readonly unknown[]) => {
+    const line = mark + all.map((a) => formatValue(a)).join(' ')
+    pushLog(ran, line)
+    if (stream) streamLog(ran, line)
   })
   const serverNames = offers.map((o) => o.name)
 
@@ -1116,8 +1128,12 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
       return { id, offset: off, length: text.length, total: full.length, done: off + text.length >= full.length, text }
     }, { idempotent: true }),
     setTimeout: Host.fn(() => { throw Host.fail('NoTimers', 'there is no setTimeout here; to wait, use: await sleep(ms)') }),
-    __log: Host.fn(([mark, text]) => { pushLog(ran, String(mark ?? '') + String(text ?? '')) }),
-    console: { log: say(''), info: say(''), debug: say(''), warn: say('warning: '), error: say('error: ') },
+    __log: Host.fn(([mark, text, kind]) => {
+      const line = String(mark ?? '') + String(text ?? '')
+      pushLog(ran, line)
+      if (kind === 'log' || kind === 'info' || kind === 'warn') streamLog(ran, line)
+    }),
+    console: { log: say('', true), info: say('', true), debug: say(''), warn: say('warning: ', true), error: say('error: ') },
   }
 }
 
