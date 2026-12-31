@@ -8,29 +8,43 @@ export interface HttpAuth {
 
 export interface HttpSession { session?: string, version?: string }
 
+export interface HttpOptions {
+  initial?: HttpSession
+  onSession?: (s: HttpSession) => void
+  /** Given a short line for each notifications/progress or notifications/message that comes while a request waits. */
+  onProgress?: (text: string) => void
+}
+
 export class Http {
   private session?: string
   private version?: string
   private greeted?: Promise<void>
   private next = 0
-  private notify?: (s: HttpSession) => void
+  // Not named notify: an instance field of that name would hide the notify method.
+  private sessionChanged?: (s: HttpSession) => void
+  private onProgress?: (text: string) => void
+  /** What the server said, in its answer to initialize, about how to use it. */
+  public instructions?: string
+  /** True once the server has said its tools changed, until takeToolsDirty() is called. */
+  public toolsDirty = false
 
   constructor(
     private url: string,
     private headers: Record<string, string>,
     private hello: object,
     private auth: HttpAuth = {},
-    initial?: HttpSession | { initial?: HttpSession, onSession?: (s: HttpSession) => void },
+    initial?: HttpSession | HttpOptions,
     onSession?: (s: HttpSession) => void,
   ) {
     let start: HttpSession | undefined
-    if (initial && ('initial' in initial || 'onSession' in initial)) {
-      const options = initial as { initial?: HttpSession, onSession?: (s: HttpSession) => void }
+    if (initial && ('initial' in initial || 'onSession' in initial || 'onProgress' in initial)) {
+      const options = initial as HttpOptions
       start = options.initial
-      this.notify = onSession ?? options.onSession
+      this.sessionChanged = onSession ?? options.onSession
+      this.onProgress = options.onProgress
     } else {
       start = initial as HttpSession | undefined
-      this.notify = onSession
+      this.sessionChanged = onSession
     }
     if (start?.session !== undefined) {
       this.session = start.session
@@ -41,7 +55,7 @@ export class Http {
 
   private changed(): void {
     try {
-      this.notify?.({
+      this.sessionChanged?.({
         ...(this.session !== undefined ? { session: this.session } : {}),
         ...(this.version !== undefined ? { version: this.version } : {}),
       })
@@ -109,6 +123,7 @@ export class Http {
     if (a === 'gone') throw new Error('there is no MCP server at this address (404)')
     if (a.error) throw new Error(`it refused the connection: ${a.error.message}`)
     this.version = a.result.protocolVersion
+    this.instructions = typeof a.result?.instructions === 'string' ? a.result.instructions : undefined
     this.changed()
     await this.post({ method: 'notifications/initialized' }, limit)
   }
@@ -172,8 +187,35 @@ export class Http {
     if (rotated) this.setSession(rotated)
     if (message.id === undefined) { await r.body?.cancel(); return }
     if (!r.headers.get('content-type')?.includes('text/event-stream')) return r.json()
-    for await (const m of events(r.body!)) if (m.id === message.id && !m.method) return m
+    for await (const m of events(r.body!)) {
+      if (m?.method) { this.heard(m); continue }
+      if (m?.id === message.id) return m
+    }
     throw new Error('the connection ended before the answer came. What was asked may have been done')
+  }
+
+  /** Gives toolsDirty and clears it. */
+  takeToolsDirty(): boolean {
+    const dirty = this.toolsDirty
+    this.toolsDirty = false
+    return dirty
+  }
+
+  /** A message from the server in a stream, other than the answer. Requests from it are not answered here. */
+  private heard(m: { method: string, params?: any }): void {
+    if (m.method === 'notifications/tools/list_changed') { this.toolsDirty = true; return }
+    if (!this.onProgress) return
+    const p = m.params ?? {}
+    let text: string | undefined
+    if (m.method === 'notifications/progress') {
+      const of = typeof p.total === 'number' ? `${p.progress}/${p.total}` : `${p.progress ?? '?'}`
+      text = `progress ${of}${typeof p.message === 'string' && p.message ? `: ${p.message}` : ''}`
+    } else if (m.method === 'notifications/message') {
+      const data = typeof p.data === 'string' ? p.data : JSON.stringify(p.data)
+      text = `${p.level ?? 'info'}${p.logger ? ` ${p.logger}` : ''}: ${data ?? ''}`.slice(0, 500)
+    }
+    if (text === undefined) return
+    try { this.onProgress(text) } catch { /* a failing listener must not break the request */ }
   }
 
   /** Tells the server that an in-flight request will not be waited for. Best effort, with its own 5 s limit. */

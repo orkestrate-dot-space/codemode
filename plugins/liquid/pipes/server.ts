@@ -8,8 +8,15 @@ import { stopped } from 'liquid'
 
 /** A message to send before anyone else may use the process. With `seconds` it is a request, and its answer is waited for. */
 interface First { method: string, params?: unknown, seconds?: number }
-interface Held { greeted: Promise<object[]>, child: ChildProcess, closed?: boolean, waiting: Map<number, (answer: object) => void>, errors: string, next: number }
+/** A notification the process sent, numbered in the order it came. */
+interface Heard { seq: number, method: string, params?: unknown }
+interface Held {
+  greeted: Promise<object[]>, child: ChildProcess, closed?: boolean, waiting: Map<number, (answer: object) => void>, errors: string, next: number,
+  heard: Heard[], seq: number, toolsDirty: boolean,
+}
 const held = new Map<string, Held>()
+/** How many notifications are kept per process; older ones are dropped. */
+const KEEP = 100
 
 /**
  * Starts a process that speaks JSON-RPC, one message per line, unless one with this name runs. Gives {pid, fresh, first}; fresh is
@@ -22,7 +29,7 @@ export async function open({ name, command, cwd, env, first }: { name: string, c
   const there = held.get(name)
   if (there) return { first: await there.greeted, pid: there.child.pid, fresh: false }
   const child = spawn(command[0]!, command.slice(1), { cwd, stdio: 'pipe', env: { ...process.env, ...env } })
-  const h: Held = { greeted: Promise.resolve([]), child, waiting: new Map(), errors: '', next: 0 }
+  const h: Held = { greeted: Promise.resolve([]), child, waiting: new Map(), errors: '', next: 0, heard: [], seq: 0, toolsDirty: false }
   held.set(name, h)
   let left: string[] = []
   child.stdout.setEncoding('utf8').on('data', (text: string) => {
@@ -104,6 +111,20 @@ export async function tell({ name, method, params }: { name: string, method: str
   say(h, { method, params })
 }
 
+/**
+ * The notifications the process sent (the last 100), oldest first, as {seq, method, params}; with since, only those after
+ * that seq. toolsDirty is true when it said its tools changed since the last call, and is cleared by this call. A process
+ * that is not running gives no events and toolsDirty false.
+ */
+export function events({ name, since }: { name: string, since?: number }) {
+  const h = held.get(name)
+  if (!h) return { events: [] as Heard[], toolsDirty: false }
+  const events = since === undefined ? [...h.heard] : h.heard.filter((e) => e.seq > since)
+  const toolsDirty = h.toolsDirty
+  h.toolsDirty = false
+  return { events, toolsDirty }
+}
+
 /** Ends a process. */
 export async function close({ name }: { name: string }) {
   const h = held.get(name)
@@ -139,6 +160,18 @@ function hear(h: Held, line: string): void {
   try { m = JSON.parse(line) } catch { return }
   if (typeof m !== 'object' || m === null) return
   if (!m.method) return h.waiting.get(m.id)?.(m)
+  if (typeof m.method !== 'string') return
   // A request from the process to us: a ping is answered, anything else is refused.
-  if (m.id !== undefined) say(h, m.method === 'ping' ? { id: m.id, result: {} } : { id: m.id, error: { code: -32601, message: 'this client does not offer that' } })
+  if (m.id !== undefined) return say(h, m.method === 'ping' ? { id: m.id, result: {} } : { id: m.id, error: { code: -32601, message: refusal(m.method) } })
+  // A notification, such as progress or a log message, even in the middle of a request: kept, never matched to an answer.
+  h.heard.push({ seq: ++h.seq, method: m.method, ...(m.params !== undefined ? { params: m.params } : {}) })
+  if (h.heard.length > KEEP) h.heard.splice(0, h.heard.length - KEEP)
+  if (m.method === 'notifications/tools/list_changed') h.toolsDirty = true
+}
+
+function refusal(method: string): string {
+  if (method === 'elicitation/create' || method === 'sampling/createMessage') {
+    return `codemode does not support interactive ${method} inside sandboxed scripts: there is no person or model to answer it. Connect the server directly to a client that offers it if you need it`
+  }
+  return `this client does not offer ${method}`
 }

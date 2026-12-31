@@ -9,6 +9,7 @@ MCP servers do. It only passes messages on, so every other plugin can change whi
 | `pipes.open` | `name`, `command` (a list), `cwd`, `env` (optional), `first` (messages, optional) | `{pid, fresh, first}`. `fresh` is false when one with this name ran already; `first` has the answers to the first messages |
 | `pipes.ask` | `name`, `method`, `params`, `seconds` (optional), `cancel` (optional: the message that tells the process to stop working on it) | the whole answer, with `result` or `error`; `{late: {id, why}}` after `seconds`; or `{gone: {sent, why}}` when the process is not there or stopped. `sent`: it may have got the message |
 | `pipes.tell` | `name`, `method`, `params` | nothing, or `gone`. For a message that has no answer |
+| `pipes.events` | `name`, `since` (optional: a `seq`) | `{events, toolsDirty}`. `events` are the notifications the process sent, oldest first, as `[{seq, method, params}]`, only those after `since` when given. `toolsDirty` is true when it sent `notifications/tools/list_changed` since the last call, and this call clears it. A process that is not running gives `{events: [], toolsDirty: false}` |
 | `pipes.close` | `name` | nothing. Kills the process and everything it started, even while it is being set up |
 | `pipes.running` | nothing | `[{name, pid}]` |
 
@@ -19,7 +20,13 @@ MCP servers do. It only passes messages on, so every other plugin can change whi
 - Put everything else in another plugin: how to set up a server, what to do when it is slow or gone, and which servers
   there are.
 - Environment variables go in `env`. In the command, other users of the computer could read them in the list of processes.
-- It answers a `ping` from a process, refuses its other requests, and drops its notifications.
+- It answers a `ping` from a process and refuses its other requests with error `-32601`. `elicitation/create` and
+  `sampling/createMessage` are refused with a message saying that codemode does not support them inside sandboxed
+  scripts, and that the server should be connected directly to a client that offers them; any other method is named in
+  the refusal.
+- It keeps the last 100 notifications of each process, numbered by a `seq` that only grows, for `pipes.events`. Ones that
+  come while a request is waiting, such as `notifications/progress` or `notifications/message`, are kept the same way
+  and never taken for its answer. They go when the process ends.
 - Changing `pipes` itself closes every process.
 - These tools can start any program. `mcp` in `liquid.json` keeps them out of an agent's sight.
 
