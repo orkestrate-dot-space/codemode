@@ -1,14 +1,24 @@
 // Runs a script in Psychoscript, a JavaScript interpreter in which a program has nothing but what `globals` below gives it: no
 // files, network, processes, keys or timers. Every tool it calls goes through `policy`.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { appDir, call, folder, piece, state, stopped } from 'liquid'
 import { Host, Runtime } from 'psychoscript'
 
+/** A setting from the environment, or `fallback` when it is missing or not a finite number of at least 0. */
+const setting = (name: string, fallback: number): number => {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
+
 // What holds for a script that does not say otherwise. None of these is a ceiling: 0 is no limit, and any number is taken.
-// The first two can also be set for every script, in plugins/script/.env.
-const TIMEOUT_SECONDS = Number(process.env.CODEMODE_TIMEOUT_SECONDS ?? 600)
-const MAX_OUTPUT = Number(process.env.CODEMODE_MAX_OUTPUT ?? 40_000)      // characters
+// They can also be set for every script, in plugins/script/.env.
+const TIMEOUT_SECONDS = setting('CODEMODE_TIMEOUT_SECONDS', 600)
+const MAX_OUTPUT = setting('CODEMODE_MAX_OUTPUT', 40_000)      // characters
+const MAX_CALLS = setting('CODEMODE_MAX_CALLS', 0)
 const MAX_LOG_LINE = 4_000
 const MAX_LOG_TOTAL = 20_000
 const MAX_STREAM_PIECES = 50
@@ -24,8 +34,19 @@ interface OfferTool {
   annotations?: { readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean }
 }
 interface Offer { name: string, tools: OfferTool[] }
-interface Ran { calls: Map<string, number>, blocked: Set<string>, log: string[], logBytes: number, logTruncated: boolean, streamed: number }
+interface Ran {
+  calls: Map<string, number>, blocked: Set<string>, log: string[], logBytes: number, logTruncated: boolean, streamed: number
+  /** Tool calls started, for maxCalls. */
+  made: number
+}
+/** A `Ran` as it is kept with a suspended job. */
+interface SavedRan { calls: [string, number][], blocked: string[], log: string[], logBytes: number, logTruncated: boolean, streamed: number, made: number }
 interface Limits { timeoutSeconds: number, maxCalls: number, maxOutput: number }
+const freshRan = (): Ran => ({ calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false, streamed: 0, made: 0 })
+const saveRan = (r: Ran): SavedRan => ({ calls: [...r.calls], blocked: [...r.blocked], log: [...r.log], logBytes: r.logBytes, logTruncated: r.logTruncated, streamed: r.streamed, made: r.made })
+const loadRan = (s: SavedRan | undefined): Ran => s
+  ? { calls: new Map(s.calls), blocked: new Set(s.blocked), log: [...s.log], logBytes: s.logBytes, logTruncated: s.logTruncated, streamed: s.streamed, made: s.made ?? 0 }
+  : freshRan()
 interface JobRecord {
   runId: string
   status: 'running' | 'done' | 'failed' | 'cancelled' | 'suspended'
@@ -37,11 +58,14 @@ interface JobRecord {
   offers: Offer[]
   limits: Limits
   snapshotFile?: string
+  /** What the run had done when it was suspended, so that a resumed run goes on counting. */
+  ran?: SavedRan
 }
 interface LiveJob {
   record: JobRecord
   controller: AbortController
   program?: any
+  ran: Ran
   done: Promise<void>
 }
 
@@ -58,16 +82,19 @@ const liveJobs = new Map<string, LiveJob>()
  * `resources.SERVER.list()`/`.read(uri)`, `prompts.SERVER.list()`/`.get(name, args)`,
  * `args`, `console.log`, `sleep(ms)`, `map(items, fn, opts)`, `mapSettled(items, fn, opts)`,
  * `retry(fn, opts)`, `sliceResult(id, offset?, length?)`, and `await search('words')`.
+ * `search` also takes `search('words', { server, limit })` or `search({ query, server, limit })`.
  * Use Promise.all or map for calls that do not wait for each other. It has no files or network of its own. Return only what you need.
+ * The client that calls this may have a tool timeout of its own that cuts a script off sooner than timeoutSeconds: for long
+ * work use `launch` and `status`.
  */
-export async function exec({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, maxCalls = 0, maxOutput = MAX_OUTPUT }: {
+export async function exec({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, maxCalls = MAX_CALLS, maxOutput = MAX_OUTPUT }: {
   /** The script: the body of an async function. */
   code: string
   /** What the script finds in `args`. */
   args?: Record<string, unknown>
-  /** When to stop the script, 600 if left out. Any number is fine; 0 is no limit. */
+  /** When to stop the script, 600 if left out. Any number is fine; 0 is no limit. A client's own tool timeout may end it sooner. */
   timeoutSeconds?: number
-  /** The most tool calls it may make. No limit if left out. */
+  /** The most tool calls it may make. 0 or left out is no limit. */
   maxCalls?: number
   /** The most characters of the result to show, 40000 if left out. Any number is fine; 0 is no limit. A longer result is kept in a file. */
   maxOutput?: number
@@ -77,14 +104,14 @@ export async function exec({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, 
 }
 
 /** Starts a script in the background and returns its runId immediately. */
-export async function launch({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, maxCalls = 0, maxOutput = MAX_OUTPUT }: {
+export async function launch({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS, maxCalls = MAX_CALLS, maxOutput = MAX_OUTPUT }: {
   /** The script: the body of an async function. */
   code: string
   /** What the script finds in `args`. */
   args?: Record<string, unknown>
   /** When to stop the script, 600 if left out. Any number is fine; 0 is no limit. */
   timeoutSeconds?: number
-  /** The most tool calls it may make. No limit if left out. */
+  /** The most tool calls it may make. 0 or left out is no limit. */
   maxCalls?: number
   /** The most characters of the result to show, 40000 if left out. Any number is fine; 0 is no limit. */
   maxOutput?: number
@@ -99,12 +126,12 @@ export async function launch({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS
   const outer = stopped()
   const onOuter = () => controller.abort(outer.reason)
   outer.addEventListener('abort', onOuter, { once: true })
-  const live: LiveJob = { record, controller, done: Promise.resolve() }
+  const live: LiveJob = { record, controller, ran: freshRan(), done: Promise.resolve() }
   liveJobs.set(runId, live)
 
   live.done = (async () => {
     try {
-      const result = await run(code, args, offers, limits, controller.signal, (p) => { live.program = p })
+      const result = await run(code, args, offers, limits, controller.signal, (p) => { live.program = p }, live.ran)
       if (live.record.status === 'suspended') return
       record.status = 'done'
       record.result = result
@@ -131,24 +158,30 @@ export async function launch({ code, args = {}, timeoutSeconds = TIMEOUT_SECONDS
   return { runId, status: 'running' as const }
 }
 
+/** A job without the list of servers and tools it was started with, nor what it kept for resuming. */
+const summary = ({ offers: _offers, ran: _ran, ...rest }: JobRecord): Omit<JobRecord, 'offers' | 'ran'> => rest
 /**
- * Returns one background run's record when `runId` is given, or `{ active, recent, suspended }`.
+ * Returns one background run's record when `runId` is given, or `{ active, recent, suspended }`. Records leave out the
+ * servers and tools a run was started with unless `full` is true.
  * @readonly
  */
-export async function status({ runId }: {
+export async function status({ runId, full = false }: {
   /** Specific background run ID. Omit to list active, recent, and suspended runs. */
   runId?: string
+  /** Include everything kept for a run, such as the servers and tools it was started with. */
+  full?: boolean
 } = {}) {
+  const shown = (j: JobRecord) => full ? j : summary(j)
   if (runId) {
     const rec = await jobs.get(runId)
     if (!rec) throw new Error(`Unknown run "${runId}".`)
-    return rec
+    return shown(rec)
   }
   const all = (await jobs.all()).map((e) => e.value).sort((a, b) => a.startedAt.localeCompare(b.startedAt))
   return {
-    active: all.filter((j) => j.status === 'running'),
-    suspended: all.filter((j) => j.status === 'suspended'),
-    recent: all.filter((j) => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled'),
+    active: all.filter((j) => j.status === 'running').map(shown),
+    suspended: all.filter((j) => j.status === 'suspended').map(shown),
+    recent: all.filter((j) => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled').map(shown),
   }
 }
 
@@ -192,6 +225,7 @@ export async function suspend({ runId }: { runId: string }) {
   writeFileSync(file, bytes, { mode: 0o600 })
   live.record.status = 'suspended'
   live.record.snapshotFile = file
+  live.record.ran = saveRan(live.ran)
   liveJobs.delete(runId)
   await jobs.set(runId, live.record)
   return { runId, status: 'suspended' as const, bytes: bytes.byteLength }
@@ -204,7 +238,8 @@ export async function resume({ runId }: { runId: string }) {
   if (rec.status !== 'suspended' || !rec.snapshotFile || !existsSync(rec.snapshotFile)) {
     throw new Error(`Run "${runId}" is not suspended or its snapshot is missing.`)
   }
-  const runtime = makeRuntime(rec.args, rec.offers, rec.limits, { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false, streamed: 0 })
+  const ran = loadRan(rec.ran)
+  const runtime = makeRuntime(rec.args, rec.offers, rec.limits, ran)
   if (typeof (runtime as any).resume !== 'function') {
     throw new Error('This Psychoscript runtime does not support resume().')
   }
@@ -214,8 +249,9 @@ export async function resume({ runId }: { runId: string }) {
   const onOuter = () => controller.abort(outer.reason)
   outer.addEventListener('abort', onOuter, { once: true })
   rec.status = 'running'
+  delete rec.ran
   await jobs.set(runId, rec)
-  const live: LiveJob = { record: rec, controller, done: Promise.resolve() }
+  const live: LiveJob = { record: rec, controller, ran, done: Promise.resolve() }
   liveJobs.set(runId, live)
   const snapFile = rec.snapshotFile
 
@@ -226,7 +262,7 @@ export async function resume({ runId }: { runId: string }) {
       const r = await resumed.run({ signal: controller.signal })
       if (!r.ok) {
         rec.status = 'failed'
-        rec.error = `The script failed: ${r.error.message}`
+        rec.error = `The script failed: ${cleanError(r.error.message)}`
       } else {
         rec.status = 'done'
         rec.result = r.value === undefined ? '(The script returned nothing. Use `return`.)' : typeof r.value === 'string' ? r.value : JSON.stringify(r.value)
@@ -917,11 +953,34 @@ async function batchAllowHints(code: string, offers: Offer[]): Promise<string[]>
   return hints
 }
 
-async function run(code: string, args: Record<string, unknown>, offers: Offer[], most: Limits, signal: AbortSignal, onProgram?: (p: any) => void): Promise<string> {
-  const ran: Ran = { calls: new Map(), blocked: new Set(), log: [], logBytes: 0, logTruncated: false, streamed: 0 }
+/**
+ * An error as the script's author would want it: `Error: Error: ` said once, and places in the program given as lines of
+ * their own code, without the lines of helpers put in front of it.
+ */
+function cleanError(message: string, offset = 0): string {
+  let text = String(message ?? '')
+  while (/\b(\w*Error): \1: /.test(text)) text = text.replace(/\b(\w*Error): \1: /g, '$1: ')
+  if (offset > 0) {
+    text = text
+      .split('\n')
+      .filter((line) => {
+        const m = /^\s*at <program>:(\d+):\d+\s*$/.exec(line) ?? /^\s*>?\s*(\d+) \|/.exec(line)
+        return !m || Number(m[1]) > offset
+      })
+      .join('\n')
+      .replace(/<program>:(\d+):(\d+)/g, (_all, l: string, c: string) => Number(l) > offset ? `<program>:${Number(l) - offset}:${c}` : '<helpers>')
+      .replace(/^(\s*>?\s*)(\d+)( \|)/gm, (_all, pre: string, l: string, bar: string) => `${pre}${Number(l) - offset}${bar}`)
+  }
+  return text
+}
+
+async function run(code: string, args: Record<string, unknown>, offers: Offer[], most: Limits, signal: AbortSignal, onProgram?: (p: any) => void, ran: Ran = freshRan()): Promise<string> {
   const loaded = await loadModules(code)
   const runtime = makeRuntime(args, offers, most, ran)
-  const fullCode = `${PRELUDE}${loaded.prelude}${loaded.code}`
+  // The helpers and imported modules each on lines of their own, so that a place in the script can be given as a line of it.
+  const head = `${PRELUDE}\n${loaded.prelude}${loaded.prelude && !loaded.prelude.endsWith('\n') ? '\n' : ''}`
+  const offset = head.split('\n').length - 1
+  const fullCode = `${head}${loaded.code}`
   let r
   try {
     if (typeof (runtime as any).program === 'function') {
@@ -936,9 +995,12 @@ async function run(code: string, args: Record<string, unknown>, offers: Offer[],
       const log = formatLogTrailer(ran)
       throw new Error(`The script was stopped.${effects(ran)}${log}`)
     }
-    if (ran.blocked.size > 0 && e instanceof Error) {
-      const hints = await batchAllowHints(code, offers).catch(() => [])
-      if (hints.length) e.message = `${e.message}\n${hints.join('\n')}`
+    if (e instanceof Error) {
+      e.message = cleanError(e.message, offset)
+      if (ran.blocked.size > 0) {
+        const hints = await batchAllowHints(code, offers).catch(() => [])
+        if (hints.length) e.message = `${e.message}\n${hints.join('\n')}`
+      }
     }
     throw e
   }
@@ -947,7 +1009,7 @@ async function run(code: string, args: Record<string, unknown>, offers: Offer[],
   const blocked = [...ran.blocked]
   if (!r.ok) {
     const late = r.error.kind === 'TimeoutExceeded'
-    const what = late ? `The script was stopped after ${most.timeoutSeconds} s. For more time give timeoutSeconds; 0 is no limit.` : `The script failed: ${r.error.message}`
+    const what = late ? `The script was stopped after ${most.timeoutSeconds} s. For more time give timeoutSeconds; 0 is no limit.` : `The script failed: ${cleanError(r.error.message, offset)}`
     const extra = blocked.filter((b) => !what.includes(b))
     const hints = ran.blocked.size > 0 ? await batchAllowHints(code, offers).catch(() => []) : []
     throw new Error(cut([what, ...extra, ...hints].join('\n') + effects(ran) + log, most.maxOutput))
@@ -1021,10 +1083,13 @@ function pushLog(ran: Ran, line: string): void {
 }
 
 function streamLog(ran: Ran, line: string): void {
-  if (ran.streamed >= MAX_STREAM_PIECES) return
+  if (ran.streamed > MAX_STREAM_PIECES) return
   ran.streamed++
   try {
-    piece(line.length > MAX_STREAM_LINE ? line.slice(0, MAX_STREAM_LINE) : line)
+    // The last piece says that there is more, and the result still has all of the console that it keeps.
+    piece(ran.streamed > MAX_STREAM_PIECES
+      ? '...further console output withheld'
+      : line.length > MAX_STREAM_LINE ? line.slice(0, MAX_STREAM_LINE) : line)
   } catch {}
 }
 
@@ -1038,15 +1103,16 @@ function sleepMs(ms: number, signal: AbortSignal): Promise<void> {
 
 /** Everything a script can reach. Add a helper for scripts here. */
 function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: number, ran: Ran): Record<string, unknown> {
-  let made = 0
   const use = (server: string, tool: string) => Host.fn(async ([input], { signal }) => {
-    if (maxCalls > 0 && ++made > maxCalls) throw Host.fail('TooManyCalls', `the script may make at most ${maxCalls} tool calls; raise maxCalls to allow more`)
+    if (maxCalls > 0 && ++ran.made > maxCalls) throw Host.fail('TooManyCalls', `the script may make at most ${maxCalls} tool calls; raise maxCalls to allow more`)
     const name = `${server}.${tool}`
     if (input !== undefined && (typeof input !== 'object' || input === null || Array.isArray(input))) throw Host.fail('WrongInput', `${name} takes one object, such as { id: 1 }`)
     let r: { value?: unknown, news?: string, blocked?: string }
     try { r = await call('policy.run', { server, tool, args: input ?? {} }, { signal }) } catch (e) {
-      count(ran, name)
-      throw Host.fail('ToolFailed', `${name}: ${(e as Error).message}`)
+      const message = (e as Error).message
+      // Refused before it reached the server: nothing was done that the script should be told stays.
+      if (!NOT_SENT.test(message)) count(ran, name)
+      throw Host.fail('ToolFailed', `${name}: ${message}`)
     }
     if (r.blocked) { ran.blocked.add(r.blocked); throw Host.fail('Blocked', r.blocked) }
     count(ran, name)
@@ -1091,7 +1157,7 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
         if (op === 'read') return Host.fn(async ([input], { signal }) => {
           const uri = typeof input === 'string' ? input : (input as any)?.uri
           if (typeof uri !== 'string' || !uri) throw Host.fail('WrongInput', `resources.${server}.read takes a URI string or { uri }`)
-          return call('servers.readResource', { server, uri }, { signal })
+          return audited('resources/read', server!, uri, () => call('servers.readResource', { server, uri }, { signal }))
         }, { type: 'async', idempotent: true })
         return Host.missing(`resources.${path.join('.')} is not available; use .list() or .read(uri)`, [`resources.${server}.list`, `resources.${server}.read`])
       },
@@ -1106,16 +1172,16 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
           const name = typeof input === 'string' ? input : (input as any)?.name
           const pArgs = typeof input === 'object' && input !== null ? (input as any).args ?? (input as any).arguments : maybeArgs
           if (typeof name !== 'string' || !name) throw Host.fail('WrongInput', `prompts.${server}.get takes a name string or { name, args? }`)
-          return call('servers.getPrompt', { server, name, ...(pArgs !== undefined ? { args: pArgs } : {}) }, { signal })
+          return audited('prompts/get', server!, name, () => call('servers.getPrompt', { server, name, ...(pArgs !== undefined ? { args: pArgs } : {}) }, { signal }))
         }, { type: 'async', idempotent: true })
         return Host.missing(`prompts.${path.join('.')} is not available; use .list() or .get(name, args?)`, [`prompts.${server}.list`, `prompts.${server}.get`])
       },
     }),
-    search: Host.fn(([query]) => call('catalog.search', { query: String(query ?? '') }), { type: 'async', idempotent: true }),
+    search: Host.fn(([query, options]) => call('catalog.search', searchInput(query, options)), { type: 'async', idempotent: true }),
     sleep: Host.fn(([ms], { signal }) => sleepMs(Number(ms), signal), { type: 'async', idempotent: true }),
     sliceResult: Host.fn(([id, offset = 0, length = 8000]) => {
-      if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) {
-        throw Host.fail('WrongInput', 'sliceResult id must be letters, digits, _ or -')
+      if (typeof id !== 'string' || !SPILL_ID.test(id)) {
+        throw Host.fail('WrongInput', 'sliceResult id must be the 32 hex characters given as id= where the result was cut')
       }
       const off = Number(offset)
       const len = Number(length)
@@ -1131,9 +1197,43 @@ function globals(args: Record<string, unknown>, offers: Offer[], maxCalls: numbe
     __log: Host.fn(([mark, text, kind]) => {
       const line = String(mark ?? '') + String(text ?? '')
       pushLog(ran, line)
-      if (kind === 'log' || kind === 'info' || kind === 'warn') streamLog(ran, line)
+      if (kind === 'log' || kind === 'info' || kind === 'warn' || kind === 'error') streamLog(ran, line)
     }),
-    console: { log: say('', true), info: say('', true), debug: say(''), warn: say('warning: ', true), error: say('error: ') },
+    console: { log: say('', true), info: say('', true), debug: say(''), warn: say('warning: ', true), error: say('error: ', true) },
+  }
+}
+
+/** An error of `policy.run` that came before the call was sent to the server. */
+const NOT_SENT = /has no tool|\bBLOCKED\b/
+/** The ids that `cut` gives a result it keeps: 128 random bits in hex. */
+const SPILL_ID = /^[a-f0-9]{32}$/
+
+/** What `catalog.search` takes, from `search(query)`, `search(query, { server, limit })` or `search({ query, server, limit })`. */
+function searchInput(query: unknown, options: unknown): { query: string, server?: string, limit?: number } {
+  const o = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
+  const opts = typeof query === 'object' && query !== null && !Array.isArray(query) ? o(query) : { ...o(options), query }
+  const out: { query: string, server?: string, limit?: number } = { query: opts.query == null ? '' : String(opts.query) }
+  if (typeof opts.server === 'string' && opts.server) out.server = opts.server
+  const limit = Number(opts.limit)
+  if (opts.limit !== undefined && Number.isFinite(limit) && limit > 0) out.limit = Math.trunc(limit)
+  return out
+}
+
+/**
+ * Reads a resource or gets a prompt, and has `policy` record it. The record never holds up or fails the read: a `policy`
+ * without `auditEvent`, or a log that cannot be written, is left be.
+ */
+async function audited<T>(kind: 'resources/read' | 'prompts/get', server: string, target: string, read: () => Promise<T>): Promise<T> {
+  const note = (ok: boolean, why?: string) => {
+    try { void Promise.resolve(call('policy.auditEvent', { kind, server, target, ok, ...(why ? { why } : {}) })).catch(() => {}) } catch {}
+  }
+  try {
+    const value = await read()
+    note(true)
+    return value
+  } catch (e) {
+    note(false, (e as Error)?.message)
+    throw e
   }
 }
 
@@ -1146,10 +1246,15 @@ function cut(text: string, most: number): string {
   if (!(most > 0) || text.length <= most) return text
   const dir = join(folder(), 'results')
   mkdirSync(dir, { recursive: true })
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  // Not to be guessed: 128 bits from the system's random source. The newest are kept by when they were written.
+  const id = randomBytes(16).toString('hex')
   const file = join(dir, `${id}.txt`)
   writeFileSync(file, text, { mode: 0o600 })
-  for (const old of readdirSync(dir).sort().slice(0, -KEEP)) rmSync(join(dir, old), { force: true })
+  const kept = readdirSync(dir).map((name) => {
+    const path = join(dir, name)
+    try { return { path, at: statSync(path).mtimeMs } } catch { return { path, at: 0 } }
+  }).sort((a, b) => a.at - b.at)
+  for (const old of kept.slice(0, -KEEP)) if (old.path !== file) rmSync(old.path, { force: true })
   return `${text.slice(0, most)}\n[Cut: ${most} of ${text.length} characters shown (id=${id}). All of it is in ${file}. To see more here, return less or give maxOutput; 0 is no limit. In a script: sliceResult("${id}", offset, length).]`
 }
 

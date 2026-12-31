@@ -1,8 +1,9 @@
 // Decides whether a script may call a tool. Every call of a script comes through `run`, and this is the only way to `servers.use`.
 import { join } from 'node:path'
-import { appendFileSync, closeSync, constants, fchmodSync, mkdirSync, openSync, readFileSync } from 'node:fs'
-import { appDir, call, folder, state, stopped } from 'liquid'
-import { isTerminal, yes } from './terminal.ts'
+import { createHash } from 'node:crypto'
+import { appendFileSync, closeSync, constants, fchmodSync, fsyncSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { appDir, call, callerInstance, folder, state, stopped } from 'liquid'
+import { isTerminal, openTerminal, yes } from './terminal.ts'
 
 /** What a person allowed for one server. Without it, only tools that say they just read may run. */
 interface Rule { /** Every tool, also those it gets later. */ all?: boolean, allow: string[], deny: string[] }
@@ -39,8 +40,16 @@ function allowedReason(rule: Rule, tool: Tool): string {
 
 interface AuditEntry {
   time: string
-  action: 'run' | 'allow' | 'deny' | 'forget'
+  action: 'run' | 'allow' | 'deny' | 'forget' | 'access'
   server: string
+  /** For `access`: what was read, such as resources/read or prompts/get. */
+  kind?: string
+  /** For `access`: the resource URI or prompt name. */
+  target?: string
+  /** Set on append: a number one higher than the entry before, and that entry's hash. */
+  seq?: number
+  prevHash?: string
+  hash?: string
   tool?: string
   as?: string
   tools?: string[]
@@ -54,16 +63,47 @@ interface AuditEntry {
   reason?: string
 }
 
-/** Writes one line to the log. The file is only ever opened for appending, with no access for anyone else. */
+const GENESIS = '0'.repeat(64)
+/** The last entry written to each log file, so that the next one can be chained to it. */
+const heads = new Map<string, { seq: number, hash: string }>()
+
+/** The last chained entry already in the file, or the start of a chain. */
+function headOf(file: string): { seq: number, hash: string } {
+  const known = heads.get(file)
+  if (known) return known
+  let text = ''
+  try { text = readFileSync(file, 'utf8') } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const e = JSON.parse(lines[i]!)
+      if (Number.isInteger(e?.seq) && typeof e?.hash === 'string') return { seq: e.seq, hash: e.hash }
+    } catch { /* not an entry */ }
+  }
+  return { seq: 0, hash: GENESIS }
+}
+
+/**
+ * Writes one line to the log, chained to the one before by `seq`, `prevHash` and a SHA-256 `hash`, and synced to disk.
+ * The file is only ever opened for appending, with no access for anyone else.
+ */
 function appendAudit(entry: AuditEntry): void {
   const dir = folder()
   mkdirSync(dir, { recursive: true })
   const file = join(dir, 'audit.jsonl')
+  const head = headOf(file)
+  const { hash: _drop, ...rest } = entry
+  const chained = { ...rest, seq: head.seq + 1, prevHash: head.hash }
+  const hash = createHash('sha256').update(JSON.stringify(chained)).digest('hex')
   const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND, 0o600)
   try {
     fchmodSync(fd, 0o600)
-    appendFileSync(fd, `${JSON.stringify(entry)}\n`, 'utf8')
+    appendFileSync(fd, `${JSON.stringify({ ...chained, hash })}\n`, 'utf8')
+    fsyncSync(fd)
   } finally { closeSync(fd) }
+  heads.set(file, { seq: chained.seq, hash })
 }
 
 /** An `allow` must be recorded before any rule changes, or nothing is allowed. */
@@ -102,6 +142,29 @@ export async function run({ server, tool, args }: { server: string, tool: string
   return value
 }
 
+/**
+ * For `script`: records that a script read a resource or got a prompt. It never fails the read: a log that cannot be written
+ * is reported on stderr. Only `script` may call this, so that nobody else can add entries to the log.
+ */
+export async function auditEvent({ kind, server, target, ok, why }: {
+  kind: 'resources/read' | 'prompts/get'
+  server: string
+  /** The resource URI or prompt name. */
+  target?: string
+  ok: boolean
+  why?: string
+}) {
+  if (!callerInstance()?.startsWith('script#')) throw new Error('only script may call this')
+  try {
+    appendAudit({
+      time: new Date().toISOString(), action: 'access', kind: String(kind), server: String(server),
+      ...(typeof target === 'string' ? { target: target.slice(0, 500) } : {}),
+      ok: ok === true, ...(typeof why === 'string' ? { reason: why.slice(0, 500) } : {}),
+    })
+  } catch (e) { console.error(`policy: could not write the audit log: ${(e as Error).message}`) }
+  return true
+}
+
 /** For `catalog` and `servers`: which of these tools are blocked. */
 export async function judge({ server, tools }: { server: string, tools: Tool[] }) {
   const rule = await rules.get(server) ?? none
@@ -132,20 +195,26 @@ export async function allow({ server, tools, terminal }: {
     time: new Date().toISOString(), action: 'allow' as const, server,
     ...(chosen ? { tools: names, as: chosen.map((t) => t.as), count: chosen.length } : { all: true, count: all.length }),
   }
-  if (!isTerminal(terminal)) {
+  // Opened once and checked: the same descriptor is the one asked in.
+  const fd = openTerminal(terminal)
+  if (fd === undefined) {
     appendAllowAudit({ ...auditBase, ok: false, reason: 'not a terminal' })
     throw new Error(`this was not allowed. It takes a person who types yes in a terminal, and this is not one. An agent should ask the person it works for to run:\n  ${command()} allow ${[server, ...chosen?.map((t) => t.as) ?? []].map(quoted).join(' ')}`)
   }
-  const risky = (chosen ?? all).filter((t) => t.destructive === true)
-  const warning = risky.length
-    ? `\n\nWARNING: destructive\n${risky.map((t) => `  ${server}.${shown(t.as)} is marked destructive: it may delete or overwrite data.`).join('\n')}`
-    : ''
-  const listed = chosen
-    ? chosen.map((t) => `  ${server}.${shown(t.as)}${t.destructive === true ? '  WARNING: destructive' : ''}`).join('\n')
-    : `  every tool of ${server}, also those it gets later. Now that is ${all.length}: ${all.map((t) => shown(t.as)).join(', ')}`
-  const many = chosen ? chosen.length : all.length
-  const question = `Agents may then use this without asking you (${many} tool${many === 1 ? '' : 's'}):\n${listed}${warning}`
-  if (!await yes(terminal, question, stopped())) {
+  let agreed: boolean
+  try {
+    const risky = (chosen ?? all).filter(destructive)
+    const warning = risky.length
+      ? `\n\nWARNING: destructive\n${risky.map((t) => `  ${server}.${shown(t.as)} may delete or overwrite data (it does not say that it does not).`).join('\n')}`
+      : ''
+    const listed = chosen
+      ? chosen.map((t) => `  ${server}.${shown(t.as)}${destructive(t) ? '  WARNING: destructive' : ''}`).join('\n')
+      : `  every tool of ${server}, also those it gets later. Now that is ${all.length}: ${all.map((t) => shown(t.as)).join(', ')}`
+    const many = chosen ? chosen.length : all.length
+    const question = `Agents may then use this without asking you (${many} tool${many === 1 ? '' : 's'}):\n${listed}${warning}`
+    agreed = await yes(fd, question, stopped())
+  } finally { closeSync(fd) }
+  if (!agreed) {
     appendAllowAudit({ ...auditBase, ok: false, reason: 'declined' })
     throw new Error('nothing was allowed')
   }
@@ -197,32 +266,51 @@ export async function audit({ limit = 50, server, onlyBlocked }: {
     throw e
   }
   let entries: AuditEntry[] = []
+  /** Lines that are not entries, such as one cut short by a crash. Counted, not hidden. */
+  let malformed = 0
   for (const line of text.split('\n')) {
     if (!line.trim()) continue
     try {
       const entry = JSON.parse(line)
-      if (entry && typeof entry === 'object') entries.push(entry)
-    } catch { /* a line cut short by a crash is not an entry */ }
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) entries.push(entry)
+      else malformed++
+    } catch { malformed++ }
   }
   if (server) entries = entries.filter((e) => e.server === server)
   if (onlyBlocked) entries = entries.filter((e) => e.action === 'run' && (e.decision === 'blocked' || e.blocked === true))
   const many = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 50
-  return many === 0 ? [] : entries.slice(-many)
+  return { entries: many === 0 ? [] : entries.slice(-many), malformed }
 }
 
-const REFUSED = / is blocked: |takes a person who types yes|only policy may call this|nothing was allowed/i
-/** Liquid tells an agent whose call failed that it can change the app. After a refusal that would be advice to get round it. */
+const REFUSED = / is blocked: |takes a person who types yes|only policy may call this|only script may call this|nothing was allowed/i
+/** Mistakes in what was typed or asked for, which changing the app would not fix. */
+const EXPECTED = /is not an HTTP server|not connected|bad name/i
+/**
+ * Liquid tells an agent whose call failed that it can change the app. After a refusal that would be advice to get round it,
+ * and after a plain mistake in the command it is noise.
+ */
 export function on({ hook, value }: { hook: string, value: any }) {
-  if (hook !== 'liquid.failed' || !REFUSED.test(value.error)) return
+  if (hook !== 'liquid.failed' || typeof value?.error !== 'string') return
+  if (!REFUSED.test(value.error) && !EXPECTED.test(value.error)) return
   return { ...value, text: '' }
 }
 
 /** For `servers`: a server that is gone leaves nothing behind that a later one with its name would get. The audit log is never truncated. */
 export async function forget({ server }: { server: string }) {
-  await rules.remove(server)
-  appendAudit({ time: new Date().toISOString(), action: 'forget', server, ok: true, reason: 'server forgotten' })
+  try { await rules.remove(server) } finally {
+    // The rules are gone whether or not this can be written.
+    try { appendAudit({ time: new Date().toISOString(), action: 'forget', server, ok: true, reason: 'server forgotten' }) } catch (e) {
+      console.error(`policy: could not write the audit log: ${(e as Error).message}`)
+    }
+  }
 }
 
+/**
+ * Whether to warn that a tool may destroy data: unless it says it does not, or that it only reads (MCP's default for
+ * destructiveHint is true). A tool may come as `servers.find` gives it, or with the server's own annotations.
+ */
+const destructive = (t: Tool & { annotations?: { readOnlyHint?: boolean, destructiveHint?: boolean } }): boolean =>
+  (t.reads ?? t.annotations?.readOnlyHint) !== true && (t.destructive ?? t.annotations?.destructiveHint) !== false
 const whole = (server: string, tools: string[]): Promise<Tool[]> => Promise.all(tools.map((tool) => call('servers.find', { server, tool })))
 /** A name from a server, without anything that would change what the terminal shows. */
 const shown = (name: string): string => name.replace(/[\p{C}\p{Z}]/gu, '?')
