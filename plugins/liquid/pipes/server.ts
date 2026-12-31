@@ -166,8 +166,8 @@ export async function close({ name }: { name: string }) {
   await ended
 }
 
-/** Ends every process. Liquid's TypeScript kit does not call it on shutdown; the exit handler below covers that. */
-export async function stop() {
+/** Ends every process. Named closeAll so it does not shadow Liquid's built-in `stop` command; the exit handler below covers shutdown. */
+export async function closeAll() {
   await Promise.all([...held.keys()].map((name) => close({ name })))
 }
 
