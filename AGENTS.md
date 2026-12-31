@@ -62,7 +62,7 @@ Scripts run in Psychoscript, and `health` in `plugins/script/index.ts` runs one 
   - `./codemode remove NAME` removes a plugin and loads (undoable with `./codemode undo N`).
 - **Verify, inspect, and roll back:**
   - `./codemode check` builds and validates edits without switching versions.
-  - `./codemode status --live` shows running PIDs, in-flight calls, and active contributions (`host/inspect`).
+  - `./codemode app status --live` shows running PIDs, in-flight calls, and active contributions (`host/inspect`).
   - `./codemode versions`, `show N`, `undo N [--restore-state]`, and `back N [--restore-state]` inspect and revert
     changes.
   - Add `"test": [...]` in `liquid.json` to run tests automatically before `load`, `update`, and `apply`.
